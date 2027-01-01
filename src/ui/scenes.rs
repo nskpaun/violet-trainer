@@ -1,245 +1,382 @@
-//! Previews: every screen with data made by hand, so each can be looked at on
-//! the Mac without Violet, a phone or a workout (`TRAINER_SCENE=<name>`, see
-//! `tools/violet_dev.py mac trainer --scene <name>`). The clock stands still
-//! in them and nothing is saved.
-use super::{App, Feed, Live, Planning, Screen, Summary, Swap, Voice};
-use crate::history::{Best, Totals};
-use crate::model::{Ask, Block, BlockKind, Effort, Energy, Equipment, Focus, Goal, Plan, Profile, SessionLog, SetLog, Source, Units, Work};
-use crate::session::{Phase, View};
+//! Previews: every screen and state with data made by hand, so each can be
+//! looked at on the Mac without a phone, the Agent or a workout
+//! (`TRAINER_SCENE=<name>`). The clock stands still in them, no call
+//! connects and nothing reaches a model; their files are in a folder of
+//! their own under the system's temporary folder.
+use super::{App, Asker, Confirm, Screen, Sheet, Shown};
+use crate::clock::Clock;
+use crate::data::{self, Card, Celebration, Data, Role};
+use crate::engine::{intake, Board};
+use crate::entries::Source;
+use crate::live::{CoachLink, Connector, Status};
+use crate::personas::Persona;
+use crate::storage::Store;
+use crate::timer::Timers;
+use crate::tools::{self, Ctx, Tally};
+use std::sync::Arc;
+use std::time::Duration;
+use violet::agent::{Error, Event, Nudge, Phase, SessionConfig, Tool};
 
-/// The scenes there are.
-pub const ALL: [&str; 18] = [
-    "setup", "setup-equipment", "setup-week", "setup-limits", "today", "today-end", "settings", "planning", "plan", "plan-end", "swap", "live", "timed", "rest",
-    "paused", "summary", "summary-end", "summary-waiting",
+/// The scenes there are. A name ending in `-end` is the same scene scrolled as far as it goes.
+pub const ALL: [&str; 34] = [
+    "today-new",
+    "today",
+    "today-end",
+    "today-connecting",
+    "call-connecting",
+    "call-empty",
+    "call-intake",
+    "call-cards",
+    "call-cards-end",
+    "call-timer",
+    "call-paused",
+    "call-scripted",
+    "call-failed",
+    "call-mic",
+    "call-notice",
+    "plan",
+    "plan-end",
+    "plan-text",
+    "overview",
+    "profile-empty",
+    "profile",
+    "chat-new",
+    "chat",
+    "chat-typing",
+    "history",
+    "history-empty",
+    "celebration",
+    "share",
+    "share-workout",
+    "settings",
+    "voices",
+    "memory",
+    "clear-history",
+    "clear-all",
 ];
 
-fn profile() -> Profile {
-    Profile {
-        goal: Goal::Muscle,
-        equipment: vec![Equipment::Bodyweight, Equipment::Dumbbells, Equipment::Bench],
-        minutes: 30,
-        days_per_week: 3,
-        ..Profile::default()
+/// A link that hears nothing and says nothing: a preview's call.
+struct Quiet;
+
+impl CoachLink for Quiet {
+    fn poll(&mut self) -> Option<Event> {
+        None
+    }
+    fn wait(&mut self, _: Duration) -> Option<Event> {
+        None
+    }
+    fn tool_result(&mut self, _: &str, _: &str, _: bool) {}
+    fn nudge(&mut self, _: &Nudge) {}
+    fn cancel_nudge(&mut self, _: &str) {}
+    fn context(&mut self, _: &str) {}
+    fn instructions(&mut self, _: &str, _: &[Tool], _: Option<&str>, _: &str) {}
+    fn mute(&mut self, _: bool) {}
+    fn interrupt(&mut self) {}
+    fn end(&mut self) {}
+}
+
+pub struct Nowhere;
+
+impl Connector for Nowhere {
+    fn start(&mut self, _: &SessionConfig) -> Result<Box<dyn CoachLink>, Error> {
+        Ok(Box::new(Quiet))
     }
 }
 
-fn ex(name: &str, sets: u8, work: Work, load: Option<f32>, rest: u16, cue: &str) -> crate::model::Exercise {
-    crate::model::Exercise { name: name.into(), key: None, sets, work, load, per_side: false, rest_secs: rest, cue: cue.into(), rpe: None }
+/// 2027-01-01 09:05 in Los Angeles.
+pub fn clock() -> Clock {
+    let ms = (violet::time::days_from_civil(2027, 1, 1) * 86_400 + 17 * 3600 + 5 * 60) * 1000;
+    Clock::at(ms, "PST8PDT,M3.2.0,M11.1.0", "Los Angeles")
 }
 
-pub fn plan(now: u64) -> Plan {
-    let reps = |min, max| Work::Reps { min, max };
-    Plan {
-        id: "preview".into(),
-        title: "Legs and a strong middle".into(),
-        summary: "Your last two sessions were upper body, so today is legs. Goblet squats go up 5 lb: you hit 10 on every set last time.".into(),
-        minutes: 32,
-        intensity: 3,
-        blocks: vec![
-            Block {
-                name: "Warm-up".into(),
-                kind: BlockKind::Warmup,
-                rounds: 1,
-                round_rest_secs: 0,
-                exercises: vec![ex("Jumping jacks", 1, Work::Time { secs: 60 }, None, 0, "Light on your feet"), ex("Bodyweight squat", 1, reps(12, 12), None, 0, "Sit back")],
-            },
-            Block {
-                name: "Main".into(),
-                kind: BlockKind::Straight,
-                rounds: 1,
-                round_rest_secs: 0,
-                exercises: vec![
-                    ex("Goblet squat", 4, reps(8, 10), Some(40.0), 90, "Chest up, sit between your heels"),
-                    ex("Romanian deadlift", 3, reps(10, 12), Some(30.0), 75, "Hips back, soft knees"),
-                ],
-            },
-            Block {
-                name: "Finisher".into(),
-                kind: BlockKind::Superset,
-                rounds: 3,
-                round_rest_secs: 60,
-                exercises: vec![ex("Reverse lunge", 3, reps(10, 10), Some(20.0), 15, "Long step back"), ex("Plank", 3, Work::Time { secs: 45 }, None, 0, "Squeeze everything")],
-            },
-            Block { name: "Cool-down".into(), kind: BlockKind::Cooldown, rounds: 1, round_rest_secs: 0, exercises: vec![ex("Hamstring stretch", 1, Work::Time { secs: 60 }, None, 0, "Breathe out")] },
-        ],
-        source: Source::Violet { model: "gpt-5".into() },
-        created_ms: now,
-        ask: Ask { focus: Focus::Lower, minutes: 30, energy: Energy::Normal, ..Ask::default() },
+fn offline() -> Asker {
+    Arc::new(|_| Err(Error { code: "offline".into(), message: String::new() }))
+}
+
+/// A fresh folder for a scene.
+fn data(tag: &str, c: &Clock) -> Data {
+    let dir = std::env::temp_dir().join(format!("trainer-scene-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::open(dir);
+    store.sync = false;
+    Data::open(store, c)
+}
+
+/// The Fitness Profile, filled in.
+fn finished(d: &mut Data) {
+    let facts: [&[&str]; 6] = [
+        &["Age: 34", "Height: 5'10\"", "Weight: 172 lb"],
+        &["Build strength, mainly legs and back", "Lose about 8 lb by spring"],
+        &["Intermediate, lifting on and off for 4 years", "3 days a week now, full body"],
+        &["Left knee: old meniscus tear, no deep lunges"],
+        &["45 minutes before work, 6:30 am"],
+        &["Home gym: dumbbells to 50 lb, bench, pull-up bar"],
+    ];
+    for (i, f) in facts.iter().enumerate() {
+        intake::prefill(&mut d.state.intake, i as u32 + 1, &f.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    }
+    d.state.profile.name = "Sam".into();
+    d.state.profile.weight_lb = Some(172.0);
+    d.save_state();
+}
+
+fn partial(d: &mut Data) {
+    intake::prefill(&mut d.state.intake, 2, &["Build strength, mainly legs and back".into()]);
+    intake::prefill(&mut d.state.intake, 4, &["Left knee: old meniscus tear, no deep lunges".into()]);
+    d.save_state();
+}
+
+/// Today's plan, some of it done.
+fn plan(d: &mut Data, c: &Clock) -> String {
+    let mut b = Board::default();
+    for cmd in [
+        r#"add "Warm-up" --steps "Jumping jacks [60s]" "Bodyweight squats [45s]" "Arm circles [30s]""#,
+        r#"add "Goblet Squat 3x10" --loop 3"#,
+        r#"add "Strength Circuit" --steps "Push-ups x12 [40s]" "DB Row x10/side [40s]" "Rest [30s]" --loop 3"#,
+        r#"add "Plank [45s]" --loop 2"#,
+        r#"add "Cooldown stretch [120s]""#,
+    ] {
+        b.run(cmd).expect("a plan");
+    }
+    for done in ["done 1", "done 2.i1", "done 2.i2", "skip 2.i3"] {
+        b.run(done).expect("marks");
+    }
+    d.add_plan("Legs and a Strong Back", b, c)
+}
+
+fn log(d: &mut Data, c: &Clock, text: &str, label: &str, at: i64, plan: Option<String>) -> u64 {
+    let (mut timers, mut tally) = (Timers::default(), Tally::default());
+    let c = c.with_ms(at);
+    let mut cx = Ctx { data: d, clock: &c, timers: &mut timers, tally: &mut tally };
+    tools::log(&mut cx, text, label, label, plan, None, Source::Coach)
+}
+
+/// A call that is up, started `ago` ms before now.
+fn live(a: &mut App, persona: Persona, plan: Option<String>, ago: i64) {
+    let now = a.now();
+    a.live.status = Status::Live;
+    a.live.phase = Phase::Listening;
+    a.live.persona = persona;
+    a.live.backend = "codex".into();
+    a.data.state.live = Some(data::Live { persona, plan, started: now - ago });
+}
+
+fn celebration() -> Celebration {
+    Celebration {
+        workout_name: "Legs and a Strong Back".into(),
+        motivational_message: "You nailed it! Every squat set at a new weight, and that plank never broke.".into(),
+        shareable_message: "Just crushed a tough leg day!".into(),
+        duration_min: 41,
+        calories: 286,
+        exercises: 9,
+        records: 2,
     }
 }
 
-fn set(name: &str, n: u8, reps: u16, load: f32, at: u64) -> SetLog {
-    SetLog { block: 1, exercise: 0, name: name.into(), set: n, target: Work::Reps { min: 8, max: 10 }, reps: Some(reps), secs: None, load: Some(load), skipped: false, at_ms: at }
-}
-
-fn history(now: u64) -> Vec<SessionLog> {
-    let day = 86_400_000;
-    let log = |title: &str, days: u64, mins: u64| SessionLog {
-        plan_id: title.into(),
-        title: title.into(),
-        focus: Focus::Upper,
-        started_ms: now.saturating_sub(days * day),
-        ended_ms: now.saturating_sub(days * day) + mins * 60_000,
-        sets: (1..=4).map(|n| set("Dumbbell press", n, 10, 35.0, now.saturating_sub(days * day))).collect(),
-        efforts: vec![("Dumbbell press".into(), Effort::Good)],
-        completed: true,
-        units: Units::Lb,
-        debrief: None,
-    };
-    vec![log("Push day", 6, 35), log("Back and arms", 4, 28), log("Upper body pump", 2, 31)]
-}
-
-fn view(phase: Phase, secs: Option<(u32, u32)>) -> View {
-    View {
-        phase,
-        step: Some(4),
-        block_name: "Main".into(),
-        exercise_name: "Goblet squat".into(),
-        cue: "Chest up, sit between your heels".into(),
-        set_words: "Set 2 of 4".into(),
-        target_words: "8\u{2013}10 reps \u{b7} 40 lb".into(),
-        secs_left: secs.map(|s| s.0),
-        secs_total: secs.map(|s| s.1),
-        progress: 0.34,
-        next_words: Some("Next: set 3 of 4 \u{b7} rest 90 s".into()),
-        elapsed_secs: 9 * 60 + 41,
-    }
-}
-
-fn live(feed: View, rating: Option<&str>) -> Live {
-    Live { feed: Feed::Still(Box::new(feed)), reps: 10, load: Some(40.0), for_step: Some(4), rating: rating.map(String::from), turn: 0 }
-}
-
-/// An answer that never comes: the preview waits for ever.
-fn waiting<T>() -> std::sync::mpsc::Receiver<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::mem::forget(tx);
-    rx
-}
-
-fn waiting_for() -> std::sync::mpsc::Receiver<Option<String>> {
-    waiting()
-}
-
-/// The app showing scene `name` (an unknown one shows Today). A name ending in
-/// `-end` is the same scene scrolled as far as it goes.
-pub fn app(name: &str, now: u64) -> App {
+/// The app showing scene `name` (an unknown one shows Today).
+pub fn app(name: &str) -> App {
     if let Some(base) = name.strip_suffix("-end") {
-        let mut a = app(base, now);
-        a.scroll.off = f32::MAX;
+        let mut a = app(base);
+        a.stick = true;
         return a;
     }
-    let history = history(now);
-    let mut a = App::new(Some(profile()), history, 2, now);
-    a.still = Some(now);
-    a.preview = true;
-    a.screen = Screen::Today;
+    let c = clock();
+    let mut d = data(name, &c);
+    let now = c.utc_ms;
+    let history = |d: &mut Data| {
+        let yesterday = now - 86_400_000;
+        log(d, &c, "30 minute easy run", "30 min Run", yesterday - 3_600_000, None);
+        log(d, &c, "Goblet squats 3x10 at 40 lb", "30 Squats", yesterday, None);
+        log(d, &c, "Plank 3 x 45 seconds", "45s Plank", now - 3 * 86_400_000, None);
+    };
     match name {
-        "setup" | "setup-equipment" | "setup-week" | "setup-limits" => {
-            a.screen = Screen::Setup;
-            a.history.clear();
-            a.setup_page = ["setup", "setup-equipment", "setup-week", "setup-limits"].iter().position(|n| *n == name).unwrap_or(0);
-            a.draft = profile();
+        "today-new" => {}
+        "today" | "today-connecting" => {
+            finished(&mut d);
+            plan(&mut d, &c);
+            history(&mut d);
+            d.add_message(Role::User, "Can we do legs today? My back is a bit tight.", false, None, now - 7_200_000);
+            d.add_message(Role::Coach, chat::CHECK_IN, false, None, now - 600_000);
+            d.state.unread = 1;
         }
-        "settings" => a.screen = Screen::Settings,
-        "planning" => {
-            let rx = waiting();
-            a.ask = Ask { focus: Focus::Lower, minutes: 30, energy: Energy::Normal, ..Ask::default() };
-            a.planning = Some(Planning { rx, status: "Looking at your last three workouts".into(), cancel: violet::agent::Cancel::new() });
-            a.screen = Screen::Planning;
-        }
-        "plan" | "swap" => {
-            a.plan = Some(plan(now));
-            a.voice = Voice::Preparing { have: 18, want: 46 };
-            a.screen = Screen::Plan;
-            if name == "swap" {
-                a.swap = Some(Swap {
-                    block: 1,
-                    exercise: 0,
-                    name: "Goblet squat".into(),
-                    options: vec![
-                        ("db_front_squat", "Dumbbell front squat".into(), "Moderate".into()),
-                        ("split_squat", "Split squat".into(), "Moderate".into()),
-                        ("box_squat", "Box squat".into(), "Easier".into()),
-                    ],
-                });
+        "call-connecting" => finished(&mut d),
+        "call-empty" | "call-intake" => {
+            if name == "call-intake" {
+                partial(&mut d);
+            } else {
+                finished(&mut d);
             }
         }
-        "live" => {
-            a.live = Some(live(view(Phase::Work { until_ms: None }, None), None));
-            a.screen = Screen::Live;
+        "call-cards" | "call-timer" | "call-paused" | "call-scripted" | "call-notice" | "call-failed" | "call-mic" => {
+            finished(&mut d);
+            let id = plan(&mut d, &c);
+            d.add_message(Role::Card, "", true, Some(Card::Welcome), now - 900_000);
+            log(&mut d, &c, "Jumping jacks 60 seconds", "60s Jumping Jacks", now - 800_000, Some(id.clone()));
+            log(&mut d, &c, "Goblet squat 10 reps at 40 lb", "10 Goblet Squat", now - 500_000, Some(id.clone()));
+            log(&mut d, &c, "Goblet squat 10 reps at 45 lb", "10 Goblet Squat", now - 300_000, Some(id));
         }
-        "timed" => {
-            let mut v = view(Phase::Work { until_ms: Some(now + 31_000) }, Some((31, 45)));
-            (v.exercise_name, v.block_name, v.target_words, v.set_words, v.cue) =
-                ("Plank".into(), "Finisher".into(), "45 s".into(), "Round 2 of 3".into(), "Squeeze everything".into());
-            v.next_words = Some("Next: Reverse lunge \u{b7} 10 reps \u{b7} 20 lb".into());
-            v.progress = 0.71;
-            a.live = Some(live(v, None));
-            a.screen = Screen::Live;
+        "plan" | "plan-text" | "overview" | "share-workout" => {
+            finished(&mut d);
+            plan(&mut d, &c);
         }
-        "rest" => {
-            let mut v = view(Phase::Rest { until_ms: now + 64_000 }, Some((64, 90)));
-            v.set_words = "Set 4 of 4 done".into();
-            v.next_words = Some("Next: Romanian deadlift \u{b7} 10\u{2013}12 reps \u{b7} 30 lb".into());
-            v.progress = 0.48;
-            a.live = Some(live(v, Some("Goblet squat")));
-            a.screen = Screen::Live;
+        "profile" => partial(&mut d),
+        "chat" | "chat-typing" => {
+            finished(&mut d);
+            d.add_message(Role::Coach, "Hi Sam \u{2014} I'm your Violet Trainer. Tap **Start Workout** to train live.", false, None, now - 86_400_000);
+            d.add_message(Role::User, "Can we do legs today? My back is a bit tight.", false, None, now - 7_200_000);
+            let id = plan(&mut d, &c);
+            let _ = id;
+            d.add_message(Role::Coach, "## Legs and a Strong Back\nI kept the deadlifts out for your back. Goblet squats lead, then a push-pull circuit.\n- **Warm-up** 2 min\n- **Goblet Squat** 3x10", false, None, now - 7_100_000);
+            log(&mut d, &c, "Goblet squat 10 reps at 40 lb", "10 Goblet Squat", now - 3_600_000, None);
+            d.add_message(Role::User, "Done with the squats, that felt heavy.", true, None, now - 3_500_000);
+            d.add_message(Role::Coach, "Great work. Shake it out, then push-ups.", true, None, now - 3_490_000);
+            d.add_message(Role::Card, "", true, Some(Card::Celebration(celebration())), now - 1_800_000);
         }
-        "paused" => {
-            a.live = Some(live(view(Phase::Paused, None), None));
-            a.screen = Screen::Live;
+        "history" => history(&mut d),
+        "celebration" | "share" => {
+            finished(&mut d);
+            d.add_message(Role::Card, "", true, Some(Card::Celebration(celebration())), now);
         }
-        "summary" | "summary-waiting" => {
-            let mut sets: Vec<SetLog> = (1..=4).map(|n| set("Goblet squat", n, 10, 40.0, now)).collect();
-            sets.extend((1..=3).map(|n| set("Romanian deadlift", n, 12, 30.0, now)));
-            let log = SessionLog {
-                plan_id: "preview".into(),
-                title: "Legs and a strong middle".into(),
-                focus: Focus::Lower,
-                started_ms: now.saturating_sub(33 * 60_000),
-                ended_ms: now,
-                sets,
-                efforts: vec![("Goblet squat".into(), Effort::Hard), ("Romanian deadlift".into(), Effort::Good)],
-                completed: true,
-                units: Units::Lb,
-                debrief: None,
-            };
-            let waiting = name == "summary-waiting";
-            a.summary = Some(Summary {
-                log,
-                totals: Totals { sets: 7, reps: 76, volume: 2680.0, minutes: 33, skipped: 0 },
-                bests: vec![Best { name: "Goblet squat".into(), words: "40 lb for 10, up from 35".into() }],
-                debrief: (!waiting).then(|| {
-                    "Strong squats: every set hit 10 at a new weight. Next time slow the deadlift down on the way back up.".into()
-                }),
-                asking: waiting.then(waiting_for),
-                kept: true,
-            });
-            a.screen = Screen::Summary;
+        "settings" | "voices" | "memory" | "clear-history" | "clear-all" => {
+            finished(&mut d);
+            d.state.memory.write("Sam trains at 6:30 am at home. Left knee: no deep lunges. Prefers short rests. Goblet squat is at 45 lb for 10.", "2026-12-30");
+            d.save_state();
         }
-        "today" => a.plan = Some(plan(now)),
+        _ => {}
+    }
+    let mut a = App::new(d, Box::new(Nowhere), offline(), c.clone());
+    a.still = Some(now);
+    let plan_id = a.data.today_plan(&c).map(|p| p.id.clone());
+    match name {
+        "today" => {}
+        "today-connecting" => a.live.status = Status::Connecting { since: now },
+        "call-connecting" => {
+            a.live.status = Status::Connecting { since: now };
+            a.screen = Screen::Call;
+        }
+        "call-empty" => {
+            live(&mut a, Persona::Planner, None, 60_000);
+            a.screen = Screen::Call;
+        }
+        "call-intake" => {
+            live(&mut a, Persona::Intake, None, 60_000);
+            a.live.phase = Phase::Speaking;
+            a.screen = Screen::Call;
+        }
+        "call-cards" => {
+            live(&mut a, Persona::Coach, plan_id, 1_000_000);
+            a.live.phase = Phase::Speaking;
+            a.screen = Screen::Call;
+        }
+        "call-timer" | "call-paused" => {
+            live(&mut a, Persona::Coach, plan_id, 1_000_000);
+            a.live.timers.start("Plank", "hold the plank", 45.0, now - 14_000);
+            if name == "call-paused" {
+                a.live.timers.pause(now);
+            } else {
+                a.live.phase = Phase::User;
+            }
+            a.screen = Screen::Call;
+        }
+        "call-scripted" => {
+            live(&mut a, Persona::Coach, plan_id, 1_000_000);
+            a.live.status = Status::Rejoining { at: now + 5_000 };
+            a.cue = Some("Goblet squat, set 3. Chest up, sit between your heels.".into());
+            a.screen = Screen::Call;
+        }
+        "call-notice" => {
+            live(&mut a, Persona::Coach, plan_id, 1_000_000);
+            a.live.status = Status::Lost { since: now };
+            a.notice = Some(("Lost the connection to your Mac. Your timers and log are kept; tap Done or Skip until the call is back.".into(), now + 6_000));
+            a.screen = Screen::Call;
+        }
+        "call-failed" => {
+            a.live.status = Status::Failed;
+            a.sheet = Some(Sheet::Failed { reason: "No connection to your Mac".into() });
+            a.screen = Screen::Call;
+        }
+        "call-mic" => {
+            a.sheet = Some(Sheet::Mic);
+            a.screen = Screen::Call;
+        }
+        "plan" => a.screen = Screen::Plan,
+        "plan-text" => {
+            a.screen = Screen::Plan;
+            a.sheet = Some(Sheet::PlanText);
+        }
+        "overview" => a.screen = Screen::Overview,
+        "profile-empty" | "profile" => a.screen = Screen::Profile,
+        "chat-new" => {
+            a.screen = Screen::Chat;
+            crate::chat::open(&mut a.data, &c);
+        }
+        "chat" => a.screen = Screen::Chat,
+        "chat-typing" => {
+            a.screen = Screen::Chat;
+            let (turn, _) = crate::chat::Turn::new(&mut a.data, &c, "What should I eat after?");
+            let (_tx, rx) = std::sync::mpsc::channel();
+            std::mem::forget(_tx);
+            let mut verbs = super::words::Verbs::new(3);
+            verbs.turn();
+            a.typing = Some(super::Typing { turn, rx, verbs, turned: now, tools: vec![tools::READ_WORKOUTS.into(), tools::RECENT_ENTRIES.into()] });
+        }
+        "history" | "history-empty" => a.screen = Screen::History,
+        "celebration" | "share" => {
+            let msg = a.data.chat.iter().rev().find(|m| matches!(m.card, Some(Card::Celebration(_)))).map_or(0, |m| m.id);
+            // (the confetti is half way down)
+            a.shown = Some(Shown { msg, c: celebration(), at: now as f64 / 1000.0 - 1.6 });
+            a.screen = if name == "share" { Screen::Share } else { Screen::Celebration };
+        }
+        "share-workout" => {
+            a.shown = Some(Shown { msg: 0, c: celebration(), at: 0.0 });
+            a.share_workout = true;
+            a.screen = Screen::Share;
+        }
+        "settings" => a.screen = Screen::Settings,
+        "voices" => {
+            a.screen = Screen::Voices;
+            a.playing = Some(1);
+        }
+        "memory" => a.screen = Screen::Memory,
+        "clear-history" => {
+            a.screen = Screen::Settings;
+            a.sheet = Some(Sheet::Confirm(Confirm::History));
+        }
+        "clear-all" => {
+            a.screen = Screen::Settings;
+            a.sheet = Some(Sheet::Confirm(Confirm::All));
+        }
+        "today-new" => {}
         _ => eprintln!("trainer: no scene {name}; there are {}", ALL.join(", ")),
     }
+    a.stick = matches!(a.screen, Screen::Chat | Screen::Call) || name.ends_with("-end");
     a
 }
+
+use crate::chat;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use violet::faceplate::{kit::shots, Typography};
 
-    /// Every scene lays out and draws; with SHOTS=dir each is kept as a picture.
+    /// Every scene lays out and draws, every target stays on the glass; with
+    /// SHOTS=dir each is kept as a picture.
     #[test]
     fn every_scene_draws() {
         let f = Typography::load();
         shots::wear(&[]);
         for name in ALL {
-            let mut app = app(name, 1_767_225_600_000);
+            let mut app = app(name);
             let mut cv = violet::Canvas::new(violet::W, violet::H);
             let all = cv.bounds();
             app.draw(&mut cv, &f, all);
-            assert!(!app.page(&f).parts.is_empty(), "{name} has something on it");
+            let page = app.page(&f);
+            assert!(!page.parts.is_empty(), "{name} has something on it");
+            for p in page.parts.iter().chain(&page.sheet) {
+                let [x, y, w, h] = p.at;
+                assert!(x >= -0.5 && x + w <= 360.5 && (p.scrolls || y + h <= 800.5), "{name}: {:?} stays on the glass at {:?}", p.kind, p.at);
+            }
             shots::keep(&format!("trainer-{name}"), &cv);
         }
     }
