@@ -225,6 +225,26 @@ pub fn sections(board: &Board) -> Vec<Section> {
         .collect()
 }
 
+/// About how long an untimed work set takes (8 to 12 reps and setting up).
+pub const REP_SET_SECS: u32 = 40;
+
+/// About how long the plan takes, for Today's "~N min": the timed work and
+/// rests as `totals` counts them, plus `REP_SET_SECS` for each untimed work
+/// set (twice for one done per side), which `totals` counts as nothing.
+pub fn estimate(s: &[Section]) -> u32 {
+    let untimed: u32 = s
+        .iter()
+        .flat_map(|x| x.exercises.iter().map(move |e| (x.rounds.max(1), e)))
+        .filter(|(_, e)| e.secs.is_none() && !names::is_rest(&e.title))
+        .map(|(n, e)| {
+            let t = e.title.to_ascii_lowercase();
+            let sides = if t.contains("/side") || t.contains("per side") || t.contains("each side") || t.contains("/leg") || t.contains("/arm") { 2 } else { 1 };
+            n * sides * REP_SET_SECS
+        })
+        .sum();
+    totals(s).0 + untimed
+}
+
 /// The numbers at the head of a plan: (total seconds, sections, exercises, intensity).
 pub fn totals(s: &[Section]) -> (u32, usize, usize, (u8, &'static str)) {
     let secs: u32 = s.iter().map(|x| x.secs).sum();
@@ -569,6 +589,23 @@ mod tests {
         let t2 = b.tasks.get(&2).unwrap();
         assert_eq!(selector(t2, 2, 1), "2.i2.s1");
         assert_eq!(selector(b.tasks.get(&3).unwrap(), 0, 0), "3");
+    }
+
+    #[test]
+    fn the_estimate_counts_rep_sets_sides_and_loop_rests() {
+        let mut b = Board::default();
+        for c in [
+            r#"add "Easy upper-body and hip warm-up [180s]""#,
+            r#"add "Romanian deadlift sets" --steps "Dumbbell Romanian deadlift x8-10" "Rest 1min 15s" --loop 3"#,
+            r#"add "Row sets" --steps "One-arm dumbbell row x10/side" "Rest 1min" --loop 3"#,
+            r#"add "Glute bridge sets" --steps "Glute bridge x12" "Rest 60s" --loop 2"#,
+        ] {
+            b.run(c).unwrap();
+        }
+        let s = sections(&b);
+        // timed: 180 + 3 x 75 + 3 x 60 + 2 x 60; rep sets: 3 x 40 + 3 x 2 x 40 + 2 x 40
+        assert_eq!(totals(&s).0, 705);
+        assert_eq!(estimate(&s), 705 + 440);
     }
 
     #[test]

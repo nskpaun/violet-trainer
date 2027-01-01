@@ -69,8 +69,15 @@ pub fn secs(title: &str) -> Option<u32> {
             if word_end("s") || word_end("sec") || word_end("secs") || word_end("second") || word_end("seconds") {
                 return Some(n);
             }
-            if word_end("min") || word_end("mins") || word_end("minute") || word_end("minutes") {
-                return Some(n * 60);
+            if let Some(w) = ["minutes", "minute", "mins", "min"].into_iter().find(|w| word_end(w)) {
+                // "1min 15s", "2 minutes 30 seconds": the seconds that follow count too
+                let more = rest[w.len()..].trim_start();
+                let extra = number_after(more, 0).and_then(|(s2, e2)| {
+                    let unit = more[e2..].trim_start();
+                    let ends = |u: &str| unit.starts_with(u) && !unit[u.len()..].starts_with(|c: char| c.is_ascii_alphabetic());
+                    ["s", "sec", "secs", "second", "seconds"].into_iter().any(ends).then_some(s2)
+                });
+                return Some(n * 60 + extra.unwrap_or(0));
             }
             i = e;
         } else {
@@ -132,6 +139,9 @@ mod tests {
         assert_eq!(secs("Rest 120s"), Some(120));
         assert_eq!(secs("Plank 60s"), Some(60));
         assert_eq!(secs("Warm up for 5 minutes"), Some(300));
+        assert_eq!(secs("Rest 1min 15s"), Some(75));
+        assert_eq!(secs("Rest 2 minutes 30 seconds"), Some(150));
+        assert_eq!(secs("Bike 5 min 20 rpm"), Some(300));
         assert_eq!(secs("Run 400m"), None);
         assert_eq!(secs("Farmer Carry 40m"), None);
         assert_eq!(secs("Goblet Squat 3x10"), None);

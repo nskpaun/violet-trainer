@@ -27,6 +27,8 @@ const IN: f32 = 16.0;
 /// A small capsule's height, and a set box's.
 const PILL_H: f32 = 24.0;
 const BOX_H: f32 = 34.0;
+/// A set's mark on the overview's exercise rows.
+const MARK: f32 = 18.0;
 /// A round key at the foot.
 const ROUND: f32 = st::KEY_H;
 
@@ -205,7 +207,7 @@ impl App {
         }
         // today's plan strip: a green dot, the name, "Today's Workout", "~N min"
         if let Some(p) = self.live_plan().or_else(|| self.data.today_plan(&c)) {
-            let secs = words::totals(&words::sections(&p.board)).0;
+            let secs = words::estimate(&words::sections(&p.board));
             let y = lay.y;
             lay.flow_at([LEFT, y, WIDE, ROW], Kind::Tile { glow: self.glow() }, Some(Hit::OpenOverview));
             lay.flow_at([LEFT + IN, y + ROW / 2.0 - 5.0, 10.0, 10.0], Kind::Dot(GREEN), None);
@@ -587,7 +589,15 @@ impl App {
                 let ey = y + 48.0 + i as f32 * 24.0;
                 let d = e.secs.map(words::duration).unwrap_or_default();
                 let dw = f.width(style(Type::Body), &d);
-                lay.flow_at([LEFT + IN, ey, inner - dw - 12.0, 20.0], text(vec![f.fit(style(Type::Body), &e.name, inner - dw - 12.0)], Type::Body, Ink::Ink, false), None);
+                // one small box per set (one for a simple task), ticked as the sets are marked
+                let marks = e.cells.len() as f32 * (MARK + 4.0);
+                let mut mx = LEFT + WIDE - IN - dw - if d.is_empty() { 0.0 } else { 8.0 } - marks + 4.0;
+                let room = mx - LEFT - IN - 8.0;
+                lay.flow_at([LEFT + IN, ey, room, 20.0], text(vec![f.fit(style(Type::Body), &e.name, room)], Type::Body, Ink::Ink, false), None);
+                for cell in &e.cells {
+                    lay.flow_at([mx, ey + 1.0, MARK, MARK], Kind::SetBox { word: String::new(), mark: mark(*cell) }, None);
+                    mx += MARK + 4.0;
+                }
                 if !d.is_empty() {
                     lay.flow_at([LEFT + WIDE - IN - dw, ey, dw, 20.0], text(vec![d], Type::Body, Ink::Soft, false), None);
                 }

@@ -445,3 +445,65 @@ fn the_fitness_profile_fills_in_live() {
     let w = r.words();
     assert!(w.contains("Categories") && w.contains("1/6 Complete") && w.contains("Fitness Goals") && w.contains("1 item") && w.contains("Get stronger"), "{w}");
 }
+
+#[test]
+fn the_coach_marks_sets_and_next_and_the_overview_follow() {
+    let mut r = Rig::new("ui-coach-marks", Vec::new());
+    r.finished_intake();
+    r.app.act(Hit::Call);
+    r.ready();
+    r.sent();
+    // the plan of the emulator run: a timed warm-up, then sets with a rest step in each
+    let plan = json!({"workout_name": "30-Minute Knee-Friendly Full-Body Strength", "commands": [
+        "add \"Easy upper-body and hip warm-up [180s]\"",
+        "add \"Romanian deadlift sets\" --steps \"Dumbbell Romanian deadlift x8-10\" \"Rest 1min 15s\" --loop 3",
+        "add \"Bench press sets\" --steps \"Dumbbell bench press x8-10\" \"Rest 1min 15s\" --loop 3",
+        "add \"Glute bridge sets\" --steps \"Glute bridge x12\" \"Rest 45s\" --loop 2"
+    ]});
+    let tool = |r: &mut Rig, id: &str, name: &str, args: serde_json::Value| {
+        r.push(Event::Tool { id: id.into(), name: name.into(), arguments: args.to_string() });
+        r.step();
+        r.sent()
+    };
+    tool(&mut r, "c1", "create_workout", plan);
+    let ls = tool(&mut r, "c2", "workout_command", json!({"commands": ["ls"]}));
+    assert!(matches!(&ls[..], [Sent::Result { output, .. }] if output.contains("1  Easy upper-body and hip warm-up [180s]  [\u{b7}]") && output.contains("s1: Dumbbell Romanian deadlift x8-10")), "{ls:?}");
+    assert!(r.words().contains("Next: Easy upper-body and hip warm-up"), "{}", r.words());
+    // the warm-up goes unmarked; the coach logs deadlift sets 1 and 2 and runs the rests on the timer
+    for (n, reps) in [(1, 10), (2, 9)] {
+        let d = format!("Dumbbell Romanian deadlift: {reps} reps with 30-pound dumbbells");
+        tool(&mut r, "d", "workout_command", json!({"commands": [format!("done 2.i{n}.s1")], "exercise_entry_description": d}));
+        tool(&mut r, "t", "set_a_timer", json!({"exercise_name": "Rest", "reasoning": "rest", "duration": 75}));
+    }
+    let id = r.app.live_plan().unwrap().id.clone();
+    let cells: Vec<_> = crate::ui::words::sections(&r.app.data.plan(&id).unwrap().board)[1].exercises[0].cells.clone();
+    assert_eq!(cells, [crate::engine::Cell::Done, crate::engine::Cell::Done, crate::engine::Cell::Todo], "the board the screens read is marked");
+    let saved = open_again(&r);
+    assert_eq!(saved.plan(&id).unwrap().board, r.app.data.plan(&id).unwrap().board, "and saved");
+    assert!(r.words().contains("Next: Rest 1min 15s \u{b7} set 2 of 3"), "Next is past the unmarked warm-up and the rest already run: {}", r.words());
+    // Done on the touch row marks what Next says
+    r.app.act(Hit::TouchDone);
+    assert!(r.words().contains("Next: Dumbbell Romanian deadlift x8-10"), "{}", r.words());
+    let spot = crate::fallback::next(&r.app.live_plan().unwrap().board).unwrap();
+    assert_eq!((spot.task, spot.iteration, spot.step), (2, 3, 1), "set 3 of the deadlifts");
+    // the overview ticks each set
+    r.app.act(Hit::OpenOverview);
+    assert_eq!(r.app.screen, Screen::Overview);
+    let marks: Vec<_> = r
+        .page()
+        .parts
+        .iter()
+        .filter_map(|p| match &p.kind {
+            Kind::SetBox { mark, .. } => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    use layout::Mark::{Done, Open};
+    assert_eq!(marks.len(), 1 + 6 + 6 + 4, "a box per set of every exercise");
+    assert_eq!(marks[..7], [Open, Done, Done, Open, Open, Done, Open], "warm-up open; deadlifts 1 and 2 done; rest 2 done by touch");
+}
+
+/// The app's data read back from its store, as after a restart.
+fn open_again(r: &Rig) -> crate::data::Data {
+    crate::data::Data::open(crate::storage::Store::open(r.app.data.store.dir.clone()), &r.app.clock())
+}

@@ -59,9 +59,30 @@ impl Spot {
     }
 }
 
-/// The first open cell.
+/// The open cell to do next: the first one after the furthest marked cell,
+/// else the first open cell. Cells the coach passed by unmarked (a warm-up it
+/// never ticked, the rest it ran on a timer) stay open in the board, as the
+/// original's engine keeps them, but no longer hold "Next" behind the set the
+/// person is on. Marked in order, as the scripted coach marks, this is the
+/// first open cell.
 pub fn next(board: &Board) -> Option<Spot> {
-    let (task, iteration, step) = board.next_todo()?;
+    let mut cells: Vec<(u32, u32, u32, Cell)> = Vec::new();
+    for t in board.tasks.values() {
+        if t.is_looped() {
+            for i in 1..=t.rounds() {
+                for s in &t.steps {
+                    if let Some(c) = t.cell(i, s.id) {
+                        cells.push((t.id, i, s.id, c.status));
+                    }
+                }
+            }
+        } else {
+            cells.push((t.id, 0, 0, t.status));
+        }
+    }
+    let open = |c: &&(u32, u32, u32, Cell)| c.3 == Cell::Todo;
+    let after = cells.iter().rposition(|c| c.3 != Cell::Todo).map_or(0, |k| k + 1);
+    let &(task, iteration, step, _) = cells[after..].iter().find(open).or_else(|| cells.iter().find(open))?;
     let t = &board.tasks[&task];
     let title = t.step(step).map_or_else(|| t.title.clone(), |s| s.title.clone());
     Some(Spot { task, iteration, step, title, of: t.rounds() })

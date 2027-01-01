@@ -209,7 +209,8 @@ fn one(cv: &mut Canvas, f: &Typography, part: &Part, pressed: Pressed, t: f64) {
                 Mark::Skipped => Some("next"),
             };
             let word_w = f.width(s, word);
-            let all = word_w + if sign.is_some() { 18.0 } else { 0.0 };
+            // a box without words (the overview's marks) centres its sign
+            let all = word_w + if sign.is_none() { 0.0 } else if word.is_empty() { 14.0 } else { 18.0 };
             let left = x + (w - all) / 2.0;
             if let Some(s) = sign {
                 self::sign(cv, s, left + 7.0, y + h / 2.0, 14.0, words);
