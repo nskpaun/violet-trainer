@@ -1,7 +1,7 @@
 # What Trainer may use. audio-out: the chime, cue tones and the scripted
 # coach, mixed over whatever music plays. llm and mic: the live call with the
 # coach through the Agent (/dev/violet/agent; a live session needs both), and
-# typed chat with companion Violet. Live sessions came with API level 3.
-min-api: 3
+# typed chat with companion Violet. Live sessions came with API level 2.
+min-api: 2
 caps: audio-out llm mic
 why: Violet plans your workout with you and coaches you through it live, by voice.

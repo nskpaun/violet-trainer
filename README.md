@@ -11,7 +11,7 @@ A live workout coach for [VioletOS](https://github.com/Immortal-Protocols/Violet
 
 ## Requirements
 
-- VioletOS with app live sessions: API level 3 (`min-api: 3` in `manifest.txt`; the runtime refuses to install Trainer on an older system).
+- VioletOS with app live sessions: API level 2 (`min-api: 2` in `manifest.txt`; the runtime refuses to install Trainer on an older system).
 - The Violet companion on your Mac, with the phone's Agent in Mac mode. The companion hosts the coach.
 - Capabilities (`manifest.txt`): `audio-out` (the chime, tones and the scripted coach), `llm` and `mic` (a live session needs both; typed chat needs `llm`).
 

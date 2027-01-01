@@ -3,7 +3,7 @@
 //! coaches it set by set, logs what you did and celebrates the end.
 //!
 //! - The call is an app session held by the phone's Agent (`caps: llm mic`,
-//!   API level 3, `violet::agent::Session`): the Agent keeps the microphone
+//!   API level 2, `violet::agent::Session`): the Agent keeps the microphone
 //!   and speaker, the Mac's model is the coach, and Trainer runs the tools
 //!   (live.rs, tools.rs) with the original's prompts (personas.rs).
 //! - The plan engine is the original's loop-task grid (engine/); the same
