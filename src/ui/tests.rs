@@ -481,8 +481,10 @@ fn the_coach_marks_sets_and_next_and_the_overview_follow() {
     let saved = open_again(&r);
     assert_eq!(saved.plan(&id).unwrap().board, r.app.data.plan(&id).unwrap().board, "and saved");
     assert!(r.words().contains("Next: Rest 1min 15s \u{b7} set 2 of 3"), "Next is past the unmarked warm-up and the rest already run: {}", r.words());
-    // Done on the touch row marks what Next says
+    // Done on the touch row marks what Next says (a rest: marked, never logged as exercise)
+    let logged = r.app.data.entries.len();
     r.app.act(Hit::TouchDone);
+    assert_eq!(r.app.data.entries.len(), logged, "a rest tapped done logs no entry");
     assert!(r.words().contains("Next: Dumbbell Romanian deadlift x8-10"), "{}", r.words());
     let spot = crate::fallback::next(&r.app.live_plan().unwrap().board).unwrap();
     assert_eq!((spot.task, spot.iteration, spot.step), (2, 3, 1), "set 3 of the deadlifts");

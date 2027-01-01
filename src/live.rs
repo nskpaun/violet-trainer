@@ -609,7 +609,10 @@ impl Live {
             (None, Some(l)) => format!("at {} {units}", num(l)),
             (None, None) => String::new(),
         };
-        let note = if status == Cell::Done {
+        let note = if status == Cell::Done && crate::engine::names::is_rest(&title) {
+            // a rest is marked, never logged as exercise (no entry, no calories)
+            format!("User tapped Done: {title}{set}")
+        } else if status == Cell::Done {
             let text = [format!("{title}{set}"), what.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ");
             let label = match reps {
                 Some(r) => format!("{r} {}", title.split('[').next().unwrap_or(&title).trim()),
