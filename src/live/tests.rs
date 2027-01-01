@@ -27,6 +27,8 @@ pub struct Wire {
     pub configs: Vec<SessionConfig>,
     /// Start results to give, in order (Ok when empty).
     pub starts: VecDeque<Result<(), Error>>,
+    /// What went to the Agent's screen, in order (kept apart from `sent`).
+    pub shows: Vec<Show>,
 }
 
 pub type Shared = Arc<Mutex<Wire>>;
@@ -68,6 +70,9 @@ impl CoachLink for FakeLink {
     }
     fn end(&mut self) {
         self.0.lock().unwrap().sent.push(Sent::End);
+    }
+    fn show(&mut self, v: &Show) {
+        self.0.lock().unwrap().shows.push(v.clone());
     }
 }
 
@@ -431,4 +436,137 @@ fn a_new_voice_mid_call_rejoins_keeping_the_workout() {
     let up = c.pump();
     assert!(!up.iter().any(|u| matches!(u, Update::Failed { .. })), "{up:?}");
     assert!(matches!(c.live.status, Status::Rejoining { .. }) && c.live.scripted());
+}
+
+fn shows(c: &Call) -> Vec<Show> {
+    std::mem::take(&mut c.wire.lock().unwrap().shows)
+}
+
+#[test]
+fn the_call_screen_setting_picks_the_surface_and_a_rejoin_keeps_it() {
+    let mut c = Call::new("live-surface");
+    c.finished_intake();
+    c.plan();
+    assert_eq!(c.data.state.call_screen, data::CallScreen::Violet, "Violet's screen by default");
+    c.live.start(&mut c.data, &c.clock.clone(), false);
+    c.ready();
+    assert_eq!(c.wire.lock().unwrap().configs[0].surface, Surface::Agent);
+    assert_eq!(c.data.state.live.as_ref().unwrap().screen, data::CallScreen::Violet);
+    // Changed mid-call: the rejoin keeps Violet's screen; the next call uses Trainer's.
+    c.data.state.call_screen = data::CallScreen::Trainer;
+    c.live.restart(&mut c.data, &c.clock.clone());
+    assert_eq!(c.wire.lock().unwrap().configs[1].surface, Surface::Agent);
+    c.ready();
+    c.live.end(&mut c.data);
+    c.live.start(&mut c.data, &c.clock.clone(), false);
+    c.ready();
+    assert_eq!(c.wire.lock().unwrap().configs[2].surface, Surface::App);
+    // Trainer's own screen: nothing goes to the Agent's.
+    shows(&c);
+    c.live.touch_done(&mut c.data, &c.clock.clone(), None, Some(10), None);
+    c.pump();
+    assert!(shows(&c).is_empty());
+}
+
+#[test]
+fn violets_screen_shows_the_next_set_the_timer_the_keys_and_the_log() {
+    let mut c = Call::new("live-show");
+    c.finished_intake();
+    c.plan();
+    c.live.start(&mut c.data, &c.clock.clone(), false);
+    assert!(shows(&c).is_empty(), "nothing before the call is up");
+    c.ready();
+    let first = shows(&c);
+    assert_eq!(first.len(), 1);
+    let s = &first[0];
+    assert_eq!(s.title, "Goblet Squat 3x10 \u{b7} set 1 of 3");
+    assert_eq!(s.line, "Then: Goblet Squat 3x10 \u{b7} set 2 of 3");
+    assert_eq!(s.keys.iter().map(|k| (k.id.as_str(), k.label.as_str())).collect::<Vec<_>>(), vec![("done", "Done"), ("skip", "Skip")]);
+    assert!(s.timer.is_none() && s.cards.is_empty());
+    // Identical shows are not sent again.
+    c.later(100);
+    c.later(100);
+    assert!(shows(&c).is_empty(), "no show on every pump");
+    // A timer: its wall-clock end, then paused with what is left.
+    c.tool("t1", "set_a_timer", serde_json::json!({"exercise_name": "Rest", "reasoning": "", "duration": 60}));
+    let s = shows(&c);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].timer, Some(ShowTimer { label: "Rest".into(), end_ms: c.clock.utc_ms + 60_000, paused_ms: None }));
+    c.later(10_000);
+    assert!(shows(&c).is_empty(), "a running timer is not re-sent as it counts");
+    c.live.timer_pause(&c.clock.clone());
+    c.pump();
+    assert_eq!(shows(&c)[0].timer, Some(ShowTimer { label: "Rest".into(), end_ms: 0, paused_ms: Some(50_000) }));
+    c.live.timer_dismiss();
+    c.pump();
+    assert!(shows(&c)[0].timer.is_none());
+    // Logged sets become cards, newest first, at most three.
+    for _ in 0..4 {
+        c.live.touch_done(&mut c.data, &c.clock.clone(), None, Some(10), None);
+    }
+    c.pump();
+    let s = shows(&c);
+    assert_eq!(s.len(), 1, "one show for what changed between pumps");
+    let s = &s[0];
+    assert_eq!(s.title, "Plank \u{b7} set 2 of 2");
+    assert_eq!(s.line, "Last: Plank [45s] set 1: 10 reps", "the last step: the last logged entry");
+    assert_eq!(s.cards.len(), 3);
+    assert_eq!(s.cards[0].title, "Plank [45s] set 1: 10 reps");
+    assert_eq!(s.cards[2].title, "Goblet Squat 3x10 set 2: 10 reps");
+    assert!(s.cards.iter().all(|k| k.line.starts_with("Logged")), "{:?}", s.cards);
+    assert!(s.cards.iter().any(|k| k.line.contains(" Calories")), "{:?}", s.cards);
+    // The workout done: no keys.
+    c.live.touch_done(&mut c.data, &c.clock.clone(), None, None, None);
+    c.pump();
+    let s = shows(&c);
+    assert_eq!(s[0].title, "Legs");
+    assert!(s[0].keys.is_empty());
+    // End clears the Agent's screen before the session ends.
+    c.sent();
+    c.live.end(&mut c.data);
+    assert_eq!(shows(&c), vec![Show::default()]);
+    assert_eq!(c.sent(), vec![Sent::End]);
+}
+
+#[test]
+fn keys_on_violets_screen_are_touch_done_and_skip() {
+    let mut c = Call::new("live-keys");
+    c.finished_intake();
+    let plan = c.plan();
+    c.live.start(&mut c.data, &c.clock.clone(), false);
+    c.ready();
+    c.sent();
+    c.push(Event::Key { id: "done".into() });
+    let up = c.pump();
+    assert!(up.iter().any(|u| matches!(u, Update::Logged(_))), "{up:?}");
+    assert_eq!(c.data.plan(&plan).unwrap().board.tasks[&1].progress(), "[■··]");
+    assert_eq!(c.sent(), vec![Sent::Nudge { text: "User tapped Done: Goblet Squat 3x10 set 1, logged".into(), reply: true, key: Some("touch".into()) }]);
+    c.push(Event::Key { id: "skip".into() });
+    c.pump();
+    assert_eq!(c.sent(), vec![Sent::Nudge { text: "User tapped Skip: Goblet Squat 3x10 set 2, skipped".into(), reply: true, key: Some("touch".into()) }]);
+    let show = shows(&c).pop().unwrap();
+    assert_eq!(show.title, "Goblet Squat 3x10 \u{b7} set 3 of 3");
+    c.push(Event::Key { id: "what".into() });
+    assert!(c.pump().is_empty());
+    assert!(c.sent().is_empty(), "an unknown key is ignored");
+}
+
+#[test]
+fn an_aside_holds_the_coach_and_is_not_a_drop() {
+    let (mut c, _) = live_with_timer("live-aside", 30);
+    c.push(Event::Aside { on: true });
+    let up = c.pump();
+    assert!(c.live.aside);
+    assert_eq!(c.live.status, Status::Live);
+    assert!(!up.iter().any(|u| matches!(u, Update::Lost | Update::Notice(_))), "{up:?}");
+    // The timer's nudge still goes: the Mac holds it until the aside is over.
+    c.later(30_000);
+    assert_eq!(c.sent(), vec![Sent::Nudge { text: "Timer ran for 30 seconds and finished".into(), reply: true, key: Some("timer-1".into()) }]);
+    c.push(Event::Aside { on: false });
+    c.pump();
+    assert!(!c.live.aside && c.live.status == Status::Live);
+    c.push(Event::Aside { on: true });
+    c.pump();
+    c.live.end(&mut c.data);
+    assert!(!c.live.aside, "End forgets the aside");
 }

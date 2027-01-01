@@ -28,6 +28,25 @@ impl Units {
     }
 }
 
+/// Where a live call is shown (Settings, "Call screen"): on Violet's Agent
+/// screen (purple, the default) or on Trainer's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CallScreen {
+    #[default]
+    Violet,
+    Trainer,
+}
+
+impl CallScreen {
+    pub fn surface(self) -> violet::agent::Surface {
+        match self {
+            CallScreen::Violet => violet::agent::Surface::Agent,
+            CallScreen::Trainer => violet::agent::Surface::App,
+        }
+    }
+}
+
 /// Who the workouts are for (Settings), what `basic_medical_info` reads and
 /// what prefills the intake's Basic Information.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -119,6 +138,9 @@ pub struct Live {
     #[serde(default)]
     pub plan: Option<String>,
     pub started: i64,
+    /// Where this call is shown; a rejoin keeps it.
+    #[serde(default)]
+    pub screen: CallScreen,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +155,8 @@ pub struct State {
     pub memory: Memory,
     /// One of the four voices; None: the default.
     pub voice: Option<String>,
+    /// Where live calls are shown.
+    pub call_screen: CallScreen,
     /// The welcome card was dismissed.
     pub welcome_seen: bool,
     /// The chat's first message was put in.
@@ -157,6 +181,7 @@ impl Default for State {
             intake_put_off: false,
             memory: Memory::default(),
             voice: None,
+            call_screen: CallScreen::Violet,
             welcome_seen: false,
             chat_opened: false,
             checkin_day: None,
@@ -545,7 +570,7 @@ pub mod tests {
         assert_ne!(a, b);
         let tomorrow = c.with_ms(c.utc_ms + 86_400_000);
         assert!(d.today_plan(&tomorrow).is_none());
-        d.state.live = Some(Live { persona: Persona::Coach, plan: Some(b.clone()), started: c.utc_ms });
+        d.state.live = Some(Live { persona: Persona::Coach, plan: Some(b.clone()), started: c.utc_ms, screen: Default::default() });
         assert_eq!(d.today_plan(&tomorrow).unwrap().id, b);
         let _ = std::fs::remove_dir_all(&d.store.dir);
     }

@@ -15,6 +15,11 @@
 //!   scripted coach and touch take over, and the call rejoins with the full
 //!   start context and the persona that was active.
 //! - End stops every timer and the thinking sound and sends nothing more.
+//! - On Violet's call screen (`Surface::Agent`, the default) the Agent draws
+//!   the call in purple; Trainer keeps it current with `show` (what's next,
+//!   the timer, Done and Skip, the last logged entries), sent when it
+//!   changes. A key tapped there is a touch; an aside (the user asking
+//!   Violet) holds the coach, and is not a drop.
 use crate::clock::Clock;
 use crate::data::{self, Card, Celebration, Data, Role};
 use crate::engine::{Board, Cell};
@@ -24,7 +29,7 @@ use crate::personas::{self, Persona};
 use crate::timer::Timers;
 use crate::tools::{self, Ctx, Effect, Mode, Tally};
 use std::time::Duration;
-use violet::agent::{Error, Event, Nudge, Phase, Session, SessionConfig, Tool};
+use violet::agent::{Error, Event, Nudge, Phase, Session, SessionConfig, Show, ShowCard, ShowKey, ShowTimer, Surface, Tool};
 
 /// One live session, as the controller uses it.
 pub trait CoachLink: Send {
@@ -38,6 +43,8 @@ pub trait CoachLink: Send {
     fn mute(&mut self, on: bool);
     fn interrupt(&mut self);
     fn end(&mut self);
+    /// What the Agent's screen shows (an `Agent`-surface session).
+    fn show(&mut self, v: &Show);
 }
 
 impl CoachLink for Session {
@@ -70,6 +77,9 @@ impl CoachLink for Session {
     }
     fn end(&mut self) {
         Session::end(self)
+    }
+    fn show(&mut self, v: &Show) {
+        Session::show(self, v)
     }
 }
 
@@ -191,6 +201,12 @@ pub struct Live {
     offline: Vec<String>,
     lost_said: bool,
     celebrated: Option<Celebration>,
+    /// Where the session in progress is shown.
+    pub surface: Surface,
+    /// The last `show` sent on this link (None: nothing yet).
+    shown: Option<Show>,
+    /// The user is talking to Violet; the coach is held (not a drop).
+    pub aside: bool,
 }
 
 impl Live {
@@ -219,6 +235,9 @@ impl Live {
             offline: Vec::new(),
             lost_said: false,
             celebrated: None,
+            surface: Surface::App,
+            shown: None,
+            aside: false,
         }
     }
 
@@ -291,6 +310,9 @@ impl Live {
         let cfg = personas::config(data, clock, self.persona, self.rejoin);
         self.welcome = !self.rejoin && cfg.kickoff == personas::FIRST_CALL;
         self.attempts += 1;
+        self.surface = cfg.surface;
+        self.shown = None;
+        self.aside = false;
         match self.connector.start(&cfg) {
             Ok(link) => {
                 self.link = Some(link);
@@ -328,7 +350,7 @@ impl Live {
             Some(p) if !p.board.complete() => p.id.clone(),
             _ => fallback::offline_plan(data, clock),
         };
-        data.state.live = Some(data::Live { persona: Persona::Coach, plan: Some(id.clone()), started: clock.utc_ms });
+        data.state.live = Some(data::Live { persona: Persona::Coach, plan: Some(id.clone()), started: clock.utc_ms, screen: data.state.call_screen });
         data.save_state();
         data.save_plans(clock);
         self.status = Status::Scripted;
@@ -381,7 +403,84 @@ impl Live {
             out.push(Update::Thinking(want));
         }
         out.extend(data.notices.drain(..).map(Update::Notice));
+        self.sync_show(data, clock);
         out
+    }
+
+    /// What the Agent's screen should show now: what's next (or in
+    /// progress), a short status, the timer, Done and Skip, and the call's
+    /// last three logged entries, newest first.
+    pub fn show_for(&self, data: &Data, clock: &Clock) -> Show {
+        let plan = active_plan(data)
+            .and_then(|id| data.plan(&id))
+            .or_else(|| data.today_plan(clock).filter(|_| self.persona == Persona::Coach));
+        let started = data.state.live.as_ref().map_or(i64::MAX, |l| l.started);
+        let logged: Vec<&crate::entries::Entry> = data.entries.iter().rev().filter(|e| e.at >= started).take(violet::agent::SHOW_CARDS).collect();
+        let last = logged.first().map(|e| format!("Last: {}", e.text));
+        let mut v = Show::default();
+        match plan.map(|p| (p, fallback::next(&p.board))) {
+            Some((p, Some(spot))) => {
+                v.title = step_words(&p.board, &spot);
+                let mut after = p.board.clone();
+                let then = after.run(&format!("done {}", spot.selector(&p.board))).ok().and_then(|_| fallback::next(&after));
+                v.line = match then {
+                    Some(t) => format!("Then: {}", step_words(&after, &t)),
+                    None => last.unwrap_or_else(|| "The last one".into()),
+                };
+                v.keys = vec![ShowKey { id: "done".into(), label: "Done".into() }, ShowKey { id: "skip".into(), label: "Skip".into() }];
+            }
+            Some((p, None)) => {
+                v.title = p.name.clone();
+                v.line = "Workout complete".into();
+            }
+            None => {
+                let intake = &data.state.intake;
+                match self.persona {
+                    Persona::Planner | Persona::Passive => v.title = self.persona.indicator().into(),
+                    _ if !crate::engine::intake::finished(intake) => {
+                        v.title = "Fitness Profile".into();
+                        let filled = crate::engine::intake::sections(intake).iter().filter(|s| !s.facts.is_empty()).count();
+                        v.line = format!("{filled}/6 complete");
+                    }
+                    p => v.title = p.indicator().into(),
+                }
+                if v.line.is_empty() {
+                    v.line = last.unwrap_or_default();
+                }
+            }
+        }
+        if let Some(t) = &self.timers.current {
+            v.timer = Some(match t.run {
+                crate::timer::Run::Running { end_ms } => ShowTimer { label: t.label.clone(), end_ms, paused_ms: None },
+                crate::timer::Run::Paused { left_ms } => ShowTimer { label: t.label.clone(), end_ms: 0, paused_ms: Some(left_ms.clamp(0, u32::MAX as i64) as u32) },
+            });
+        }
+        v.cards = logged
+            .iter()
+            .map(|e| ShowCard {
+                title: e.text.clone(),
+                line: match e.kcal.map(|k| k.round() as i64).filter(|k| *k > 0) {
+                    Some(k) => format!("Logged \u{b7} {k} Calories"),
+                    None => "Logged".into(),
+                },
+            })
+            .collect();
+        v
+    }
+
+    /// Keep the Agent's screen current: a `show` when what it shows changed.
+    fn sync_show(&mut self, data: &Data, clock: &Clock) {
+        if self.surface != Surface::Agent || self.status != Status::Live || self.link.is_none() {
+            return;
+        }
+        let v = self.show_for(data, clock);
+        if self.shown.as_ref() == Some(&v) {
+            return;
+        }
+        if let Some(l) = self.link.as_mut() {
+            l.show(&v);
+        }
+        self.shown = Some(v);
     }
 
     fn event(&mut self, e: Event, data: &mut Data, clock: &Clock) -> Vec<Update> {
@@ -396,7 +495,10 @@ impl Live {
                 let plan = data.today_plan(clock).map(|p| p.id.clone()).filter(|_| self.persona == Persona::Coach);
                 match &mut data.state.live {
                     Some(l) => l.persona = self.persona,
-                    None => data.state.live = Some(data::Live { persona: self.persona, plan, started: clock.utc_ms }),
+                    None => {
+                        let screen = if self.surface == Surface::Agent { data::CallScreen::Violet } else { data::CallScreen::Trainer };
+                        data.state.live = Some(data::Live { persona: self.persona, plan, started: clock.utc_ms, screen })
+                    }
                 }
                 data.save_state();
                 if self.muted {
@@ -458,6 +560,16 @@ impl Live {
                 } else if !e.message.is_empty() {
                     eprintln!("trainer: a turn failed: {}", e.message);
                 }
+            }
+            Event::Key { id } => match id.as_str() {
+                // a key on the Agent's screen is the touch row's Done or Skip
+                "done" => out.extend(self.touch_done(data, clock, None, None, None)),
+                "skip" => out.extend(self.touch_skip(data, clock, None)),
+                _ => {}
+            },
+            Event::Aside { on } => {
+                // The Mac holds the coach and its nudges meanwhile; the call goes on.
+                self.aside = on;
             }
             Event::Ended { reason } => {
                 self.link = None;
@@ -766,6 +878,9 @@ impl Live {
     /// sound stops, mute resets, the tally clears, nothing goes to the model.
     pub fn end(&mut self, data: &mut Data) -> Vec<Update> {
         if let Some(mut l) = self.link.take() {
+            if self.shown.as_ref().is_some_and(|s| *s != Show::default()) {
+                l.show(&Show::default());
+            }
             l.end();
         }
         self.finish(data, "end")
@@ -784,6 +899,8 @@ impl Live {
         self.status = Status::Idle;
         self.rejoin = false;
         self.covering = false;
+        self.shown = None;
+        self.aside = false;
         data.state.live = None;
         data.save_state();
         let mut out = Vec::new();
@@ -799,6 +916,12 @@ impl Live {
 /// The plan the workout in progress uses.
 fn active_plan(data: &Data) -> Option<String> {
     data.state.live.as_ref().and_then(|l| l.plan.clone()).filter(|id| data.plan(id).is_some())
+}
+
+/// "Romanian deadlift \u{b7} set 2 of 3": a step as the call screen's "Next:" line names it.
+fn step_words(board: &Board, spot: &fallback::Spot) -> String {
+    let set = board.tasks.get(&spot.task).filter(|t| t.rounds() > 1).map_or(String::new(), |_| format!(" \u{b7} set {} of {}", spot.iteration, spot.of.max(1)));
+    format!("{}{set}", crate::ui::words::bare(&spot.title))
 }
 
 /// " set 2" for a looped task's iteration selector, "" otherwise.

@@ -65,6 +65,8 @@ pub enum Hit {
     Voices,
     Voice(usize),
     Units(usize),
+    /// Settings' "Call screen": 0 Violet (the Agent's purple screen), 1 Trainer.
+    CallScreen(usize),
     Memory,
     ClearMemory,
     ClearHistory,

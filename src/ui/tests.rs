@@ -509,3 +509,56 @@ fn the_coach_marks_sets_and_next_and_the_overview_follow() {
 fn open_again(r: &Rig) -> crate::data::Data {
     crate::data::Data::open(crate::storage::Store::open(r.app.data.store.dir.clone()), &r.app.clock())
 }
+
+#[test]
+fn the_call_screen_setting_defaults_to_violet_and_is_kept() {
+    let mut r = Rig::new("ui-call-screen", Vec::new());
+    r.app.act(Hit::Settings);
+    let w = r.words();
+    assert!(w.contains("Call screen") && w.contains("Violet") && w.contains("Trainer"), "{w}");
+    assert!(r.page().parts.iter().any(|p| matches!(&p.kind, Kind::Chip { word, on: true } if word == "Violet")), "Violet is chosen by default");
+    r.app.act(Hit::CallScreen(1));
+    assert_eq!(r.app.data.state.call_screen, CallScreen::Trainer);
+    assert!(r.page().parts.iter().any(|p| matches!(&p.kind, Kind::Chip { word, on: true } if word == "Trainer")));
+    let back = Data::open(r.app.data.store.clone(), &r.app.clock());
+    assert_eq!(back.state.call_screen, CallScreen::Trainer, "saved with the other settings");
+    r.app.act(Hit::Back);
+    r.finished_intake();
+    r.app.act(Hit::Call);
+    assert_eq!(r.wire.lock().unwrap().configs[0].surface, violet::agent::Surface::App);
+    // A state file from before the setting reads as Violet's screen.
+    let old: crate::data::State = serde_json::from_str(r#"{"v":1,"next_id":3,"voice":"zoey","live":{"persona":"coach","started":5}}"#).unwrap();
+    assert_eq!(old.call_screen, CallScreen::Violet);
+    assert_eq!(old.live.unwrap().screen, CallScreen::Violet);
+}
+
+#[test]
+fn on_violets_screen_trainers_call_screen_still_works_and_says_with_violet() {
+    let mut r = Rig::new("ui-agent-surface", Vec::new());
+    r.finished_intake();
+    r.plan();
+    r.app.act(Hit::Call);
+    assert_eq!(r.app.screen, Screen::Call, "the start is unchanged: Trainer is in front");
+    r.ready();
+    assert_eq!(r.wire.lock().unwrap().configs[0].surface, violet::agent::Surface::Agent);
+    assert!(r.words().contains("Next: Goblet Squat 3x10 \u{b7} set 1 of 3"));
+    assert!(r.hits().contains(&Hit::TouchDone) && r.hits().contains(&Hit::End));
+    let shown = r.wire.lock().unwrap().shows.last().cloned().unwrap();
+    assert_eq!(shown.title, "Goblet Squat 3x10 \u{b7} set 1 of 3");
+    // Done on the Agent's screen marks the plan and Trainer's screen follows.
+    r.sent();
+    r.push(Event::Key { id: "done".into() });
+    r.step();
+    assert_eq!(r.app.live_plan().unwrap().board.tasks[&1].progress(), "[■··]");
+    assert!(r.words().contains("Next: Goblet Squat 3x10 \u{b7} set 2 of 3"), "{}", r.words());
+    assert!(matches!(&r.sent()[..], [Sent::Nudge { .. }]));
+    // An aside: "With Violet" on Trainer's own screen, and back.
+    r.push(Event::Aside { on: true });
+    r.step();
+    assert!(r.words().contains("With Violet"), "{}", r.words());
+    r.push(Event::Aside { on: false });
+    r.step();
+    assert!(!r.words().contains("With Violet") && r.words().contains("Listening"));
+    r.app.act(Hit::End);
+    assert_eq!(r.wire.lock().unwrap().shows.last(), Some(&violet::agent::Show::default()), "End clears the Agent's screen");
+}

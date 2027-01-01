@@ -142,6 +142,15 @@ pub fn turn_rules() -> TurnRules {
     TurnRules { holds: Vec::new(), backchannels: Vec::new(), merge: true }
 }
 
+/// Where the call is shown: the setting, except that a rejoin keeps the
+/// screen of the call in progress.
+pub fn screen(data: &Data, rejoin: bool) -> crate::data::CallScreen {
+    match (&data.state.live, rejoin) {
+        (Some(l), true) => l.screen,
+        _ => data.state.call_screen,
+    }
+}
+
 /// The whole start of a call.
 pub fn config(data: &Data, clock: &Clock, persona: Persona, rejoin: bool) -> SessionConfig {
     SessionConfig {
@@ -154,6 +163,7 @@ pub fn config(data: &Data, clock: &Clock, persona: Persona, rejoin: bool) -> Ses
         turn: Some(turn_rules()),
         persona: persona.label().into(),
         resume: rejoin,
+        surface: screen(data, rejoin).surface(),
     }
 }
 
@@ -816,7 +826,7 @@ mod tests {
         d.plan_mut(&id).unwrap().board.run("done 1").unwrap();
         assert_eq!(choose(&d, &c, false), Persona::Planner);
         // After a dropped call the persona that was active wins.
-        d.state.live = Some(Live { persona: Persona::Passive, plan: None, started: c.utc_ms });
+        d.state.live = Some(Live { persona: Persona::Passive, plan: None, started: c.utc_ms, screen: Default::default() });
         assert_eq!(choose(&d, &c, false), Persona::Passive);
         let _ = std::fs::remove_dir_all(&d.store.dir);
     }

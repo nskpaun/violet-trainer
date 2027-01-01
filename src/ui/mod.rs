@@ -21,13 +21,13 @@ mod draw;
 mod layout;
 mod scenes;
 mod screens;
-mod words;
+pub(crate) mod words;
 
 use crate::audio::{self, Cmd, Engine};
 use crate::chat::{self, Job, Step, Turn};
 use crate::clock::Clock;
 use crate::coach::Tone;
-use crate::data::{Card, Celebration, Data, Role, Units};
+use crate::data::{CallScreen, Card, Celebration, Data, Role, Units};
 use crate::engine::Cell;
 use crate::live::{self, Live, Status, Update};
 use crate::personas::Persona;
@@ -900,6 +900,12 @@ impl App {
                 let mut p = self.data.state.profile.clone();
                 p.units = if i == 0 { Units::Lb } else { Units::Kg };
                 self.data.set_profile(p);
+                self.redraw();
+            }
+            Hit::CallScreen(i) => {
+                // a call in progress keeps its screen; the next one uses this
+                self.data.state.call_screen = if i == 0 { CallScreen::Violet } else { CallScreen::Trainer };
+                self.data.save_state();
                 self.redraw();
             }
             Hit::Memory => self.go(Screen::Memory),

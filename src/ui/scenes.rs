@@ -73,6 +73,7 @@ impl CoachLink for Quiet {
     fn mute(&mut self, _: bool) {}
     fn interrupt(&mut self) {}
     fn end(&mut self) {}
+    fn show(&mut self, _: &violet::agent::Show) {}
 }
 
 pub struct Nowhere;
@@ -158,7 +159,7 @@ fn live(a: &mut App, persona: Persona, plan: Option<String>, ago: i64) {
     a.live.phase = Phase::Listening;
     a.live.persona = persona;
     a.live.backend = "codex".into();
-    a.data.state.live = Some(data::Live { persona, plan, started: now - ago });
+    a.data.state.live = Some(data::Live { persona, plan, started: now - ago, screen: Default::default() });
 }
 
 fn celebration() -> Celebration {

@@ -6,7 +6,7 @@ use super::layout::{across, Hit, Ink, Kind, Lay, Mark, Page, Part, Tone, Type, B
 use super::words::{self, Sort};
 use super::{App, Confirm, Screen, Sheet};
 use crate::chat;
-use crate::data::{Card, Message, Role, Units};
+use crate::data::{CallScreen, Card, Message, Role, Units};
 use crate::engine::{intake, Cell};
 use crate::live::Status;
 use crate::personas::Persona;
@@ -275,6 +275,7 @@ impl App {
             Status::Lost { .. } | Status::Rejoining { .. } => "Connection lost \u{b7} Reconnecting",
             Status::Scripted => "Scripted coach",
             Status::Idle | Status::Failed => "",
+            Status::Live if self.live.aside => "With Violet",
             Status::Live if self.live.muted => "Muted",
             Status::Live => match self.live.phase {
                 Phase::Connecting => "Connecting...",
@@ -848,6 +849,10 @@ impl App {
         head_back(&mut lay);
         row(&mut lay, "Choose Voice", words::voice_name(self.data.state.voice.as_deref()), "", Some(Hit::Voices));
         lay.gap(st::APART - st::GAP);
+        lay.group("Call screen", "");
+        let screen = self.data.state.call_screen;
+        lay.chips(&["Violet".into(), "Trainer".into()], 2, Hit::CallScreen, |i| (i == 0) == (screen == CallScreen::Violet));
+        lay.gap(st::APART);
         lay.group("Weights in", "");
         let units = self.data.state.profile.units;
         lay.chips(&["Pounds".into(), "Kilos".into()], 2, Hit::Units, |i| (i == 0) == (units == Units::Lb));
