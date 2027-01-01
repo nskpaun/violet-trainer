@@ -182,6 +182,9 @@ pub struct Live {
     attempts: u32,
     just_log: bool,
     rejoin: bool,
+    /// The call dropped (or restarts) mid-workout: the scripted coach covers
+    /// until a rejoin is Ready, and the rejoin keeps trying.
+    covering: bool,
     welcome: bool,
     scripted: Scripted,
     /// What happened while the call was down, told to the coach on rejoin.
@@ -210,6 +213,7 @@ impl Live {
             attempts: 0,
             just_log: false,
             rejoin: false,
+            covering: false,
             welcome: false,
             scripted: Scripted::default(),
             offline: Vec::new(),
@@ -226,6 +230,7 @@ impl Live {
     /// The scripted coach has the workout now.
     pub fn scripted(&self) -> bool {
         matches!(self.status, Status::Lost { .. } | Status::Rejoining { .. } | Status::Scripted)
+            || (self.covering && matches!(self.status, Status::Connecting { .. } | Status::Retry { .. }))
     }
 
     pub fn celebration(&self) -> Option<&Celebration> {
@@ -248,10 +253,28 @@ impl Live {
         self.connect(data, clock)
     }
 
-    /// Tap again while connecting: cancel.
+    /// A new voice mid-call: the session starts again as a rejoin, keeping
+    /// the timers, the persona, the plan in progress and the tally.
+    pub fn restart(&mut self, data: &mut Data, clock: &Clock) -> Vec<Update> {
+        if self.status != Status::Live || data.state.live.is_none() {
+            return Vec::new();
+        }
+        if let Some(mut l) = self.link.take() {
+            l.end();
+        }
+        self.rejoin = true;
+        self.covering = true;
+        self.attempts = 0;
+        self.connect(data, clock)
+    }
+
+    /// Tap again while connecting: cancel. A rejoin's cancel ends the call.
     pub fn cancel(&mut self, data: &mut Data) -> Vec<Update> {
         if let Some(mut l) = self.link.take() {
             l.end();
+        }
+        if self.rejoin && matches!(self.status, Status::Connecting { .. } | Status::Retry { .. }) {
+            return self.finish(data, "cancelled");
         }
         if matches!(self.status, Status::Connecting { .. } | Status::Retry { .. }) {
             self.status = Status::Idle;
@@ -274,18 +297,19 @@ impl Live {
                 self.status = Status::Connecting { since: clock.utc_ms };
                 vec![Update::Connecting]
             }
-            Err(e) => self.start_failed(e, clock),
+            Err(e) => self.start_failed(e, data, clock),
         }
     }
 
-    fn start_failed(&mut self, e: Error, clock: &Clock) -> Vec<Update> {
+    fn start_failed(&mut self, e: Error, data: &mut Data, clock: &Clock) -> Vec<Update> {
         if let Some(mut l) = self.link.take() {
             l.end();
         }
-        if matches!(self.status, Status::Rejoining { .. } | Status::Lost { .. }) || (self.rejoin && self.attempts > 2) {
+        if self.covering || matches!(self.status, Status::Rejoining { .. } | Status::Lost { .. }) {
             // A rejoin keeps trying while the scripted coach has the workout.
+            self.covering = true;
             self.status = Status::Rejoining { at: clock.utc_ms + REJOIN_EVERY_MS };
-            return Vec::new();
+            return self.dropped(data, clock);
         }
         if self.attempts < 2 && retryable(&e) {
             self.status = Status::Retry { at: clock.utc_ms + RETRY_MS };
@@ -325,7 +349,7 @@ impl Live {
         let now = clock.utc_ms;
         match self.status {
             Status::Connecting { since } if now - since >= CONNECT_LIMIT_MS => {
-                out.extend(self.start_failed(Error { code: "timeout".into(), message: String::new() }, clock));
+                out.extend(self.start_failed(Error { code: "timeout".into(), message: String::new() }, data, clock));
             }
             Status::Retry { at } | Status::Rejoining { at } if now >= at => out.extend(self.connect(data, clock)),
             _ => {}
@@ -347,10 +371,8 @@ impl Live {
                         out.extend(self.act(acts, data, clock, &id));
                     }
                 }
-                _ => {
-                    // No call at all (typed chat open): the original's typed note.
-                    data.add_message(Role::User, "Timer finished!", false, None, now);
-                }
+                // No call at all: the chime alone (nothing is put in the person's mouth).
+                _ => {}
             }
         }
         let want = self.thinking_since.is_some_and(|t| now - t >= THINKING_AFTER_MS) && self.status == Status::Live;
@@ -368,6 +390,7 @@ impl Live {
             Event::Ready { backend, .. } => {
                 let was = self.status;
                 self.status = Status::Live;
+                self.covering = false;
                 self.backend = backend.clone();
                 self.lost_said = false;
                 let plan = data.today_plan(clock).map(|p| p.id.clone()).filter(|_| self.persona == Persona::Coach);
@@ -429,7 +452,7 @@ impl Live {
             Event::Tool { id, name, arguments } => out.extend(self.tool(&id, &name, &arguments, data, clock)),
             Event::Error(e) => {
                 if matches!(self.status, Status::Connecting { .. }) {
-                    out.extend(self.start_failed(e, clock));
+                    out.extend(self.start_failed(e, data, clock));
                 } else if e.code != "failed" {
                     // The rest come just before Ended; that decides.
                 } else if !e.message.is_empty() {
@@ -440,13 +463,14 @@ impl Live {
                 self.link = None;
                 match (self.status, reason.as_str()) {
                     (Status::Connecting { .. }, r) if r != "user" => {
-                        out.extend(self.start_failed(Error { code: if r == "lost" { "unreachable".into() } else { r.into() }, message: String::new() }, clock));
+                        out.extend(self.start_failed(Error { code: if r == "lost" { "unreachable".into() } else { r.into() }, message: String::new() }, data, clock));
                     }
                     (Status::Live | Status::Lost { .. }, "lost" | "error" | "frozen") if data.state.live.is_some() => {
                         // Dropped under us: keep the workout, rejoin with the persona that was active.
                         let was_live = self.status == Status::Live;
                         self.status = Status::Rejoining { at: clock.utc_ms + RETRY_MS };
                         self.rejoin = true;
+                        self.covering = true;
                         self.attempts = 0;
                         if was_live {
                             out.extend(self.dropped(data, clock));
@@ -759,6 +783,7 @@ impl Live {
         self.scripted = Scripted::default();
         self.status = Status::Idle;
         self.rejoin = false;
+        self.covering = false;
         data.state.live = None;
         data.save_state();
         let mut out = Vec::new();

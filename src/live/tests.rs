@@ -333,3 +333,102 @@ fn celebration_reaches_the_screen() {
     assert!(c.sent().contains(&Sent::Result { id: "t1".into(), output: "Workout celebration displayed for 'Legs'".into(), reply: true }));
     assert!(c.live.celebration().is_some());
 }
+
+/// A call with a plan, live, a rest timer of `secs` running.
+fn live_with_timer(tag: &str, secs: u32) -> (Call, String) {
+    let mut c = Call::new(tag);
+    c.finished_intake();
+    let plan = c.plan();
+    c.live.start(&mut c.data, &c.clock.clone(), false);
+    c.ready();
+    c.tool("t1", "set_a_timer", serde_json::json!({"exercise_name": "Rest", "reasoning": "", "duration": secs}));
+    c.sent();
+    (c, plan)
+}
+
+#[test]
+fn a_rejoin_after_a_drop_keeps_trying() {
+    let (mut c, _) = live_with_timer("live-rejoin-retry", 900);
+    c.push(Event::Ended { reason: "lost".into() });
+    c.pump();
+    for _ in 0..4 {
+        // Each attempt opens, then the Agent says the Mac is unreachable.
+        c.later(REJOIN_EVERY_MS);
+        assert!(matches!(c.live.status, Status::Connecting { .. }), "{:?}", c.live.status);
+        assert!(c.live.scripted(), "the scripted coach covers while the rejoin connects");
+        c.push(Event::Error(Error { code: "unreachable".into(), message: String::new() }));
+        let up = c.pump();
+        assert!(!up.iter().any(|u| matches!(u, Update::Failed { .. })), "{up:?}");
+        assert!(matches!(c.live.status, Status::Rejoining { .. }), "{:?}", c.live.status);
+    }
+    assert!(c.data.state.live.is_some() && c.live.timers.current.is_some());
+    c.later(REJOIN_EVERY_MS);
+    assert!(c.ready().contains(&Update::Rejoined));
+}
+
+#[test]
+fn a_timer_or_touch_while_a_rejoin_connects_reaches_the_coach() {
+    let (mut c, plan) = live_with_timer("live-rejoin-connecting", 5);
+    c.push(Event::Ended { reason: "lost".into() });
+    c.pump();
+    c.later(2_000);
+    assert!(matches!(c.live.status, Status::Connecting { .. }));
+    c.live.touch_done(&mut c.data, &c.clock.clone(), None, Some(10), None);
+    assert_eq!(c.data.plan(&plan).unwrap().board.tasks[&1].progress(), "[■··]");
+    let up = c.later(3_500);
+    assert!(up.iter().any(|u| matches!(u, Update::TimerFinished { .. })));
+    assert!(matches!(c.live.status, Status::Connecting { .. }));
+    assert!(!c.data.chat.iter().any(|m| m.role == Role::User && m.text.contains("Timer finished")), "no made-up user line");
+    c.ready();
+    let s = c.sent();
+    assert!(
+        matches!(&s[..], [Sent::Context(t)] if t.contains("User tapped Done: Goblet Squat 3x10 set 1") && t.contains("timer finished while the call was down")),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn a_timer_with_no_call_puts_nothing_in_the_chat() {
+    let mut c = Call::new("live-timer-idle");
+    c.live.timers.start("Rest", "", 5.0, c.clock.utc_ms);
+    let up = c.later(5_000);
+    assert!(up.iter().any(|u| matches!(u, Update::TimerFinished { .. })));
+    assert!(c.data.chat.is_empty(), "{:?}", c.data.chat);
+}
+
+#[test]
+fn cancelling_a_rejoin_ends_the_call() {
+    let (mut c, _) = live_with_timer("live-rejoin-cancel", 90);
+    c.push(Event::Ended { reason: "lost".into() });
+    c.pump();
+    c.later(2_000);
+    assert!(matches!(c.live.status, Status::Connecting { .. }));
+    let up = c.live.cancel(&mut c.data);
+    assert!(up.contains(&Update::Ended { reason: "cancelled".into() }));
+    assert_eq!(c.live.status, Status::Idle);
+    assert!(c.live.timers.current.is_none(), "End stops every timer");
+    assert!(c.data.state.live.is_none());
+    assert!(!c.later(90_000).iter().any(|u| matches!(u, Update::TimerFinished { .. })));
+}
+
+#[test]
+fn a_new_voice_mid_call_rejoins_keeping_the_workout() {
+    let (mut c, plan) = live_with_timer("live-voice", 90);
+    c.live.touch_done(&mut c.data, &c.clock.clone(), None, Some(10), None);
+    c.sent();
+    let up = c.live.restart(&mut c.data, &c.clock.clone());
+    assert!(!up.iter().any(|u| matches!(u, Update::Ended { .. })), "{up:?}");
+    assert!(c.sent().contains(&Sent::End), "the old session ends");
+    let cfg = c.wire.lock().unwrap().configs.last().unwrap().clone();
+    assert_eq!((cfg.persona.as_str(), cfg.resume, cfg.kickoff.as_str()), ("coach", true, personas::REJOIN));
+    assert!(c.live.timers.current.is_some(), "the rest timer keeps running");
+    assert_eq!(c.data.state.live.as_ref().and_then(|l| l.plan.clone()), Some(plan));
+    assert_eq!(c.live.tally.entries.len(), 1);
+    assert!(c.ready().contains(&Update::Rejoined));
+    // A restart that cannot reach the Mac keeps trying, the scripted coach covering.
+    c.live.restart(&mut c.data, &c.clock.clone());
+    c.push(Event::Error(Error { code: "unreachable".into(), message: String::new() }));
+    let up = c.pump();
+    assert!(!up.iter().any(|u| matches!(u, Update::Failed { .. })), "{up:?}");
+    assert!(matches!(c.live.status, Status::Rejoining { .. }) && c.live.scripted());
+}

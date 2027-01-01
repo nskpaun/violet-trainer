@@ -185,8 +185,8 @@ pub struct Data {
     pub chat: Vec<Message>,
     /// Things the app must tell the person (a save that failed, pruning).
     pub notices: Vec<String>,
-    /// Ids of the plans in the archive file.
-    archived: Vec<String>,
+    /// The plans as the archive file holds them (to see when one changed).
+    archived: Vec<Plan>,
 }
 
 impl Data {
@@ -200,7 +200,7 @@ impl Data {
         });
         let today: Option<PlanFile> = store.read_json(storage::TODAY);
         let archive: Option<PlanFile> = store.read_json(storage::PLANS);
-        let archived: Vec<String> = archive.as_ref().map(|a| a.plans.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+        let archived: Vec<Plan> = archive.as_ref().map(|a| a.plans.clone()).unwrap_or_default();
         let mut plans: Vec<Plan> = archive.map(|a| a.plans).unwrap_or_default();
         for p in today.map(|t| t.plans).unwrap_or_default() {
             if !plans.iter().any(|q| q.id == p.id) {
@@ -256,16 +256,16 @@ impl Data {
     }
 
     /// Today's and yesterday's plans and the one in progress go to the small
-    /// file; older ones move to the archive, which is only written then.
+    /// file; older ones go to the archive, which is written only when its
+    /// plans (or an edit to one of them) change.
     pub fn save_plans(&mut self, clock: &Clock) -> bool {
         let today = clock.today();
         let live = self.state.live.as_ref().and_then(|l| l.plan.clone());
         let (recent, old): (Vec<&Plan>, Vec<&Plan>) =
             self.plans.iter().partition(|p| clock.day_of(p.created) >= today - 1 || live.as_deref() == Some(p.id.as_str()));
         let recent = PlanFile { v: storage::SCHEMA, plans: recent.into_iter().cloned().collect() };
-        let old_ids: Vec<String> = old.iter().map(|p| p.id.clone()).collect();
         let mut ok = true;
-        if old_ids != self.archived {
+        if old.len() != self.archived.len() || old.iter().zip(&self.archived).any(|(a, b)| *a != b) {
             let mut old: Vec<Plan> = old.into_iter().cloned().collect();
             // The archive keeps the newest plans that fit its cap.
             loop {
@@ -279,7 +279,7 @@ impl Data {
             }
             let file = PlanFile { v: storage::SCHEMA, plans: old };
             ok &= self.persist("older workouts", |s| s.write_json(storage::PLANS, &file));
-            self.archived = file.plans.iter().map(|p| p.id.clone()).collect();
+            self.archived = file.plans;
         }
         ok & self.persist("today's workout", |s| s.write_json(storage::TODAY, &recent))
     }
@@ -403,10 +403,11 @@ impl Data {
         self.prune_entries(4);
         let n = self.archived.len() / 4;
         if n > 0 {
-            let gone: Vec<String> = self.archived.drain(..n).collect();
+            let gone: Vec<String> = self.archived.drain(..n).map(|p| p.id).collect();
             self.plans.retain(|p| !gone.contains(&p.id));
-            let old: Vec<Plan> = self.plans.iter().filter(|p| self.archived.contains(&p.id)).cloned().collect();
-            let _ = self.store.write_json(storage::PLANS, &PlanFile { v: storage::SCHEMA, plans: old });
+            let old: Vec<Plan> = self.plans.iter().filter(|p| self.archived.iter().any(|a| a.id == p.id)).cloned().collect();
+            let _ = self.store.write_json(storage::PLANS, &PlanFile { v: storage::SCHEMA, plans: old.clone() });
+            self.archived = old;
         }
         for stray in self.store.others(&[storage::STATE, storage::TODAY, storage::PLANS, storage::ENTRIES, storage::CHAT]) {
             self.store.remove(&stray);
@@ -546,6 +547,23 @@ pub mod tests {
         assert!(d.today_plan(&tomorrow).is_none());
         d.state.live = Some(Live { persona: Persona::Coach, plan: Some(b.clone()), started: c.utc_ms });
         assert_eq!(d.today_plan(&tomorrow).unwrap().id, b);
+        let _ = std::fs::remove_dir_all(&d.store.dir);
+    }
+
+    #[test]
+    fn an_edit_to_an_archived_plan_is_saved() {
+        let mut d = open("archived-edit");
+        let c = clock();
+        let mut b = Board::default();
+        b.run(r#"add "Goblet Squat 3x10""#).unwrap();
+        let old = d.add_plan("Old", b, &c.with_ms(c.utc_ms - 3 * 86_400_000));
+        d.save_plans(&c);
+        let p = d.plan_mut(&old).unwrap();
+        p.board.run("done 1").unwrap();
+        p.updated = c.utc_ms;
+        d.save_plans(&c);
+        let back = Data::open(d.store.clone(), &c);
+        assert!(back.plan(&old).unwrap().board.complete(), "the mark on a 3-day-old plan survives a restart");
         let _ = std::fs::remove_dir_all(&d.store.dir);
     }
 }

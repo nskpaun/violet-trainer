@@ -491,17 +491,11 @@ impl App {
         self.updates(ups);
     }
 
-    /// A new voice while a call is up: the call starts again in it, keeping the log.
+    /// A new voice while a call is up: the call rejoins in it, keeping the
+    /// timers, the persona, the plan in progress and the log.
     fn restart_for_voice(&mut self) {
-        if self.live.status != Status::Live {
-            return;
-        }
         let c = self.clock();
-        let (tally, just_log) = (self.live.tally.clone(), self.live.persona == Persona::Passive);
-        let ups = self.live.end(&mut self.data);
-        self.updates(ups.into_iter().filter(|u| !matches!(u, Update::Ended { .. })).collect());
-        let ups = self.live.start(&mut self.data, &c, just_log);
-        self.live.tally = tally;
+        let ups = self.live.restart(&mut self.data, &c);
         self.updates(ups);
     }
 
