@@ -169,6 +169,9 @@ pub(crate) struct App {
     /// The scripted coach's lines, rendered (48 kHz).
     clips: HashMap<String, Vec<i16>>,
     clips_rx: Option<Receiver<(String, Vec<i16>)>>,
+    /// Asking the person for the model and the microphone before a call, one after the other
+    /// (the answer to each, and whether the call is "just log").
+    asking: Option<(Receiver<Result<(), &'static str>>, bool)>,
     clips_for: Option<String>,
     /// The voice being heard: its index, and the demo on its way.
     pub playing: Option<usize>,
@@ -275,6 +278,7 @@ impl App {
             held: false,
             clips: HashMap::new(),
             clips_rx: None,
+            asking: None,
             clips_for: None,
             playing: None,
             preview_rx: None,
@@ -479,12 +483,25 @@ impl App {
     }
 
     fn start_call(&mut self, c: &Clock, just_log: bool) {
-        // A refused microphone says so before anything is tried.
-        if self.still.is_none() && violet::sys("consent mic").trim() == "deny" {
-            self.sheet = Some(Sheet::Mic);
+        // On the phone, ask for the model and the microphone first, one prompt at a time and
+        // waiting for each answer: `consent` does not wait, and a second prompt asked while the
+        // first is up is refused ("not now"), which would end the call before it starts.
+        if self.still.is_none() {
+            if self.asking.is_some() {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(ask_ahead(&["llm", "mic"]));
+            });
+            self.asking = Some((rx, just_log));
             self.redraw();
             return;
         }
+        self.start_call_now(c, just_log);
+    }
+
+    fn start_call_now(&mut self, c: &Clock, just_log: bool) {
         self.compose.close();
         let ups = self.live.start(&mut self.data, c, just_log);
         self.go(Screen::Call);
@@ -1034,7 +1051,7 @@ impl App {
         if self.live.active() || self.live.timers.current.is_some() {
             sooner(PUMP);
         }
-        if self.typing.is_some() || self.running.is_some() || self.preview_rx.is_some() || self.clips_rx.is_some() || !self.work.is_empty() && !self.live.active() {
+        if self.typing.is_some() || self.running.is_some() || self.preview_rx.is_some() || self.clips_rx.is_some() || self.asking.is_some() || !self.work.is_empty() && !self.live.active() {
             sooner(PUMP);
         }
         if let Some((_, until)) = &self.notice {
@@ -1073,6 +1090,26 @@ impl App {
         self.updates(ups);
         self.typing_news();
         self.work_news();
+        if let Some((rx, just_log)) = &self.asking {
+            let just_log = *just_log;
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.asking = None;
+                    match answer {
+                        Ok(()) => self.start_call_now(&c, just_log),
+                        Err("mic") => self.sheet = Some(Sheet::Mic),
+                        Err(_) => {
+                            self.sheet = Some(Sheet::Failed {
+                                reason: "Trainer needs your permission to talk to Violet's model. Allow it when the phone asks, or in Settings › Applications.".into(),
+                            })
+                        }
+                    }
+                    self.redraw();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.asking = None,
+            }
+        }
         if let Some(rx) = &self.clips_rx {
             loop {
                 match rx.try_recv() {
@@ -1360,3 +1397,22 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests;
+
+/// Ask the phone for each power in turn and wait for the person's answer to each (the system's
+/// prompt is up meanwhile; `consent CAP` answers "ask" until it is answered). Err: the power
+/// refused, or not answered within 90 s.
+fn ask_ahead(caps: &[&'static str]) -> Result<(), &'static str> {
+    for cap in caps {
+        let since = std::time::Instant::now();
+        loop {
+            let answer = violet::sys(&format!("consent {cap}"));
+            match answer.trim() {
+                "allow" => break,
+                "deny" => return Err(cap),
+                _ if since.elapsed() > Duration::from_secs(90) => return Err(cap),
+                _ => std::thread::sleep(Duration::from_millis(400)),
+            }
+        }
+    }
+    Ok(())
+}
