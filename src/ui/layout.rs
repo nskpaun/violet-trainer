@@ -3,7 +3,7 @@
 //! finger on it does. Drawing and hit-testing read the same list, so a key is
 //! always touched where it is seen. Parts that scroll stand in content
 //! coordinates and are seen `off` higher, inside the screen's window.
-use violet::faceplate::{ring::Mode, studio as st};
+use violet::faceplate::studio as st;
 
 /// Targets reach this far past what is drawn: sweaty fingers miss by a few points.
 pub const SLOP: f32 = 4.0;
@@ -19,72 +19,75 @@ pub const WIDE: f32 = 360.0 - 2.0 * st::EDGE;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Back,
-    Next,
     Settings,
-    EditProfile,
-    Pick(Group, usize),
-    Toggle(Toggle),
-    PlanIt,
-    OpenPlan,
+    /// The one call key: Speak / Start Workout, Connecting... (cancels), or back to the call.
+    Call,
+    JustLog,
+    /// A quick action (chat::QUICK_ACTIONS).
+    Quick(usize),
+    OpenChat,
+    OpenHistory,
+    OpenProfile,
+    OpenOverview,
+    /// The full plan of a chat card (its message id), or today's (0).
+    OpenPlan(u64),
+    // the call
+    Mute,
+    End,
+    TimerDismiss,
+    TimerPause,
+    TimerStart,
+    TimerReset,
+    TouchDone,
+    TouchSkip,
+    /// The coach's words: a tap cuts in.
+    Interrupt,
+    // cards (by message id)
+    DeleteEntry(u64),
+    WelcomeGotIt(u64),
+    CelebrationShare(u64),
+    CelebrationDone(u64),
+    // the plan
+    Section(u32),
+    /// A set box: task, iteration (0 for a simple task), step.
+    SetBox(u32, u32, u32),
+    SharePlan,
+    // chat
+    Send,
+    ChatMenu,
+    // celebration and share
+    ShareAchievement,
+    Finish,
+    ShareTab(bool),
+    ShareToggle(usize),
+    Copy,
+    // settings
+    Voices,
+    Voice(usize),
+    Units(usize),
+    /// Settings' "Call screen": 0 Violet (the Agent's purple screen), 1 Trainer.
+    CallScreen(usize),
+    Memory,
+    ClearMemory,
+    ClearHistory,
+    ClearAll,
+    // sheets
+    Confirm,
     Cancel,
-    Start,
-    Easier,
-    Harder,
-    NewPlan,
-    Exercise(usize, usize),
-    SwapPick(usize),
-    SwapKeep,
+    Scripted,
+    TryAgain,
+    OpenSettings,
     /// Beside a sheet: it closes.
     Away,
-    Done,
-    Skip,
-    SkipExercise,
-    Pause,
-    Resume,
-    End,
-    AddRest,
-    Reps(i8),
-    Load(i8),
-    Effort(usize),
-    Finish,
 }
 
-/// The choices a chip belongs to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Group {
-    Goal,
-    Experience,
-    Equipment,
-    Minutes,
-    Days,
-    Units,
-    Limits,
-    Focus,
-    Length,
-    Energy,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Toggle {
-    Voice,
-    Headset,
-}
-
-/// The signs a round key carries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sign {
-    Left,
-    More,
-    Pause,
-    Minus,
-    Plus,
-}
-
-/// How a key is painted: the one thing to do (black), or any other (grey).
+/// How a key is painted: the one thing to do (black), any other (grey), or End (red).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Dark,
     Light,
+    Red,
+    Green,
 }
 
 /// The sizes of words a screen uses.
@@ -94,8 +97,10 @@ pub enum Type {
     Body,
     /// 17/22, a page's name and what is said at once.
     Title,
-    /// 32/38 medium: the exercise in a workout, read at arm's length.
+    /// 32/38 medium: a workout's name, read at arm's length.
     Huge,
+    /// 12/16, captions and badges.
+    Small,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,30 +108,56 @@ pub enum Ink {
     Ink,
     Soft,
     Faint,
+    Green,
+    Red,
+}
+
+/// A set box's mark.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mark {
+    Open,
+    Done,
+    Skipped,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind {
     Name(String),
     NameLine(String, String),
-    Disc(Sign),
+    /// A round key with a line icon ("left", "more", "mic", "trash", ...); `on`: tinted (a muted mic).
+    Icon { icon: &'static str, tone: Tone, on: bool },
     Group { name: String, end: String },
     Chip { word: String, on: bool },
-    /// A key; one taller than a foot key says its word large, with `line` under it.
-    Key { word: String, tone: Tone, ring: bool, line: String },
+    /// A key; `ring`: Violet's ring turns before the word (connecting).
+    Key { word: String, tone: Tone, ring: bool },
     Row { first: String, second: String, end: String },
     Switch { first: String, second: String, on: bool },
     Text { lines: Vec<String>, style: Type, ink: Ink, mid: bool },
-    /// The one large figure of a page, its unit, and what it counts under it.
-    Figure { value: String, unit: String, counts: String },
+    /// The one large figure of a page, and what it counts under it.
+    Figure { value: String, counts: String },
     /// A tile of figures beside each other, each with what it counts.
     Stats(Vec<(String, String)>),
-    /// Violet's ring, doing `Mode`.
-    Ring(Mode),
-    /// A countdown: `share` of it still to go, the seconds, and what it counts.
-    Countdown { share: f32, secs: String, label: String },
-    /// How far through the workout, 0 to 1.
-    Bar(f32),
+    /// Violet's ring, thinking.
+    Ring,
+    /// A grey tile behind a card's words; `glow`: it just changed (0 to 1).
+    Tile { glow: f32 },
+    /// A chat bubble: yours (dark, at the right) or the coach's.
+    Bubble { lines: Vec<String>, mine: bool },
+    /// A small capsule of words.
+    Pill { word: String, tone: Tone },
+    /// A coloured dot (an intake section, today's plan).
+    Dot(u32),
+    /// A set box: "Set 2", with its mark.
+    SetBox { word: String, mark: Mark },
+    /// How long an exercise is: a ring filled to min(secs / 120, 1) and the time.
+    Dial { share: f32, words: String },
+    /// The edge of the glass glows: the coach speaks (`coach`), or you do.
+    Glow { coach: bool },
+    /// A grey bar where a fact will stand.
+    Skeleton,
+    Trophy,
+    /// Confetti falling since `start` (the ring's clock, seconds); none before half a second.
+    Confetti { start: f64 },
     /// The white box of a sheet over the shaded page.
     Sheet,
 }
@@ -212,11 +243,6 @@ impl Page {
     pub fn place(&self, hit: Hit, off: f32) -> Option<[f32; 4]> {
         self.sheet.iter().chain(&self.parts).find(|p| p.hit == Some(hit)).map(|p| self.seen(p, off))
     }
-
-    /// Where the first part of a kind is seen (a countdown, the bar).
-    pub fn place_of(&self, is: impl Fn(&Kind) -> bool, off: f32) -> Option<[f32; 4]> {
-        self.parts.iter().find(|p| is(&p.kind)).map(|p| self.seen(p, off))
-    }
 }
 
 /// Lays a page out from the top down: what scrolls flows, the head and foot are placed.
@@ -258,11 +284,11 @@ impl Lay {
         self.flow(20.0, Kind::Group { name: name.into(), end: end.into() }, None);
         self.y += st::UNDER;
     }
-    /// Chips in `cols` columns: `on(i)` says which are chosen.
-    pub fn chips(&mut self, group: Group, words: &[String], cols: usize, on: impl Fn(usize) -> bool) {
+    /// Chips in `cols` columns: `hit(i)` says what each does, `on(i)` which are chosen.
+    pub fn chips(&mut self, words: &[String], cols: usize, hit: impl Fn(usize) -> Hit, on: impl Fn(usize) -> bool) {
         for (i, word) in words.iter().enumerate() {
             let at = chip_at(self.y, i, cols);
-            self.flow_at(at, Kind::Chip { word: word.clone(), on: on(i) }, Some(Hit::Pick(group, i)));
+            self.flow_at(at, Kind::Chip { word: word.clone(), on: on(i) }, Some(hit(i)));
         }
         self.y += chips_height(words.len(), cols);
     }
@@ -359,10 +385,10 @@ mod tests {
 
     fn page() -> Page {
         let mut lay = Lay::new(200.0, 600.0);
-        lay.fixed([12.0, 44.0, 44.0, 44.0], Kind::Disc(Sign::Left), Some(Hit::Back));
-        lay.chips(Group::Focus, &["A".into(), "B".into(), "C".into(), "D".into()], 3, |i| i == 1);
+        lay.fixed([12.0, 44.0, 44.0, 44.0], Kind::Icon { icon: "left", tone: Tone::Light, on: false }, Some(Hit::Back));
+        lay.chips(&["A".into(), "B".into(), "C".into(), "D".into()], 3, Hit::Quick, |i| i == 1);
         lay.gap(600.0);
-        lay.flow(52.0, Kind::Chip { word: "Far".into(), on: false }, Some(Hit::Start));
+        lay.flow(52.0, Kind::Chip { word: "Far".into(), on: false }, Some(Hit::Call));
         lay.done()
     }
 
@@ -380,26 +406,26 @@ mod tests {
     fn a_touch_finds_what_is_seen_there() {
         let p = page();
         let b = chip_at(200.0, 1, 3);
-        assert_eq!(p.hit(b[0] + 10.0, b[1] + 10.0, 0.0), Some(Hit::Pick(Group::Focus, 1)));
+        assert_eq!(p.hit(b[0] + 10.0, b[1] + 10.0, 0.0), Some(Hit::Quick(1)));
         // a little beside it still counts, half the gap does not reach the next one
-        assert_eq!(p.hit(b[0] - 3.0, b[1] + 10.0, 0.0), Some(Hit::Pick(Group::Focus, 1)));
+        assert_eq!(p.hit(b[0] - 3.0, b[1] + 10.0, 0.0), Some(Hit::Quick(1)));
         assert_eq!(p.hit(30.0, 60.0, 0.0), Some(Hit::Back));
         // scrolled 100 up: the chip is 100 higher, and what left the window is not touched
-        assert_eq!(p.hit(b[0] + 10.0, b[1] - 90.0, 100.0), Some(Hit::Pick(Group::Focus, 1)));
+        assert_eq!(p.hit(b[0] + 10.0, b[1] - 90.0, 100.0), Some(Hit::Quick(1)));
         assert_eq!(p.hit(b[0] + 10.0, b[1] + 10.0, 100.0), None);
         assert!(p.max_scroll() > 0.0, "what is below the window can be scrolled to");
-        let far = p.parts.iter().find(|x| x.hit == Some(Hit::Start)).unwrap().at;
+        let far = p.parts.iter().find(|x| x.hit == Some(Hit::Call)).unwrap().at;
         assert_eq!(p.hit(100.0, far[1] + 10.0, 0.0), None, "below the window nothing is touched");
-        assert_eq!(p.hit(100.0, far[1] + 10.0 - p.max_scroll(), p.max_scroll()), Some(Hit::Start));
+        assert_eq!(p.hit(100.0, far[1] + 10.0 - p.max_scroll(), p.max_scroll()), Some(Hit::Call));
     }
 
     #[test]
     fn with_a_sheet_up_only_the_sheet_counts() {
         let mut p = page();
         p.sheet.push(Part { at: [8.0, 500.0, 344.0, 292.0], kind: Kind::Sheet, hit: None, scrolls: false });
-        p.sheet.push(Part { at: [16.0, 700.0, 328.0, 63.0], kind: Kind::Chip { word: "Keep".into(), on: false }, hit: Some(Hit::SwapKeep), scrolls: false });
+        p.sheet.push(Part { at: [16.0, 700.0, 328.0, 63.0], kind: Kind::Chip { word: "Keep".into(), on: false }, hit: Some(Hit::Cancel), scrolls: false });
         assert_eq!(p.hit(30.0, 60.0, 0.0), Some(Hit::Away), "the page under it is not touched");
-        assert_eq!(p.hit(100.0, 720.0, 0.0), Some(Hit::SwapKeep));
+        assert_eq!(p.hit(100.0, 720.0, 0.0), Some(Hit::Cancel));
         assert_eq!(p.hit(100.0, 520.0, 0.0), None, "the sheet's own ground does nothing");
     }
 

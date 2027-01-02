@@ -1,191 +1,128 @@
-//! The screens and the event loop.
+//! The screens and the event loop (plan 3.4).
 //!
-//! - **Setup** asks once who the workouts are for (four short pages of chips).
-//! - **Today** asks what today should be (focus, minutes, energy) and hands it
-//!   to Violet with one key; recent sessions stand under it.
-//! - **Planning** shows Violet's ring and her live status words while the Mac
-//!   plans; when she cannot be reached the phone plans from its library and
-//!   says so plainly.
-//! - **Plan** shows the workout, lets it be made easier or harder or an
-//!   exercise swapped, and prepares the coach's voice meanwhile.
-//! - **Live** coaches the workout: the exercise large, a countdown ring for
-//!   timed work and rest, reps and load steppers, and one huge Done key.
-//! - **Summary** says what was done, the new bests and Violet's few words.
+//! - **Today**: the one call key ("Speak" until the Fitness Profile is done,
+//!   then "Start Workout"), today's plan strip, the quick actions (typed
+//!   chats), "Just log", and the ways to the chat, history and profile.
+//! - **Call**: the headline (countdown, workout name, or "Fitness Profile"),
+//!   the timer's keys, the call's cards, touch Done and Skip, and the key row
+//!   (plan or profile, mute, End). The edge of the glass glows while you or
+//!   the coach speak.
+//! - **Plan** (full, "Workout Plan") and **Overview** ("Today's Workout").
+//! - **Profile** (the Fitness Profile), **Chat**, **History**,
+//!   **Celebration**, **Share**, **Settings**, **Voices**, **Memory**.
 //!
-//! The loop sleeps until the next thing that matters: a touch, the session's
-//! next due moment (`Session::next_due_ms`), four times a second while a
-//! countdown is seen, or every frame while something moves. Only what changed
-//! is drawn again. Violet drives it by voice through app_api; headphone
-//! play/pause finishes a set when the profile allows it.
+//! The loop pumps the call (`live::Live::pump`, 10 Hz while one is up), runs
+//! typed chat and the after-call jobs off the UI thread, plays the chime and
+//! the scripted coach's cues (audio.rs), holds the audio stream for the whole
+//! call (so Trainer keeps running behind other apps) and shows the timer at
+//! the top edge while Trainer is behind. The SDK sends the heartbeat.
+mod compose;
 mod draw;
 mod layout;
 mod scenes;
 mod screens;
-mod words;
+pub(crate) mod words;
 
-use crate::audio::{Cmd, Engine};
-use crate::history::{self, Best, Totals};
-use crate::model::{self, Effort, Plan, Profile, SessionLog, Work};
-use crate::session::{Event, Phase, Session, View};
-use crate::voice::{self, Progress};
-use crate::{coach, library, planner, store};
-use layout::{Group, Hit, Scroll, Toggle};
-use std::fs::File;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use crate::audio::{self, Cmd, Engine};
+use crate::chat::{self, Job, Step, Turn};
+use crate::clock::Clock;
+use crate::coach::Tone;
+use crate::data::{CallScreen, Card, Celebration, Data, Role, Units};
+use crate::engine::Cell;
+use crate::live::{self, Live, Status, Update};
+use crate::personas::Persona;
+use crate::storage::{self, Store};
+use compose::Compose;
+use layout::{Hit, Scroll};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use violet::agent::Error;
 use violet::faceplate::{self as fp, look, touch::Touch, Typography};
 use violet::{device, top, Canvas, Rect, Screen as Glass};
 
-/// What Violet may ask of Trainer by voice.
-const METHODS: [&str; 8] = ["status", "done", "skip", "pause", "resume", "rest", "plan", "end"];
-/// A countdown is drawn again this often while it is seen; the workout's clock every second.
-const RING_EVERY: Duration = Duration::from_millis(250);
-const CLOCK_EVERY: Duration = Duration::from_secs(1);
+/// While a call is up the loop wakes this often: tool calls are answered well
+/// inside the Mac's 5 s and the countdown shows every second.
+const PUMP: Duration = Duration::from_millis(100);
+/// How long a notice stays.
+const NOTICE_MS: i64 = 6_000;
+/// The flash after the plan changed.
+const FLASH_MS: i64 = 900;
+/// The thinking sound's beat.
+const THINK_EVERY: Duration = Duration::from_millis(1200);
 /// The wake lock lapses after ten minutes; it is taken again before that.
 const WAKE_EVERY: Duration = Duration::from_secs(300);
-/// Voice and debrief answers are looked for this often while they are awaited.
-const POLL: Duration = Duration::from_millis(250);
-/// The minutes a session can be asked for.
-pub(crate) const LENGTHS: [u16; 5] = [15, 20, 30, 45, 60];
-/// A plan made this recently is today's plan.
-const TODAY_MS: u64 = 16 * 3600 * 1000;
-/// The coach's clips kept on the phone, at most.
-const VOICE_BYTES: u64 = 8 << 20;
 /// A finger that goes this far is moving the page, not pressing a key.
 const DRAG: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Screen {
-    Setup,
     Today,
-    Settings,
-    Planning,
+    Call,
     Plan,
-    Live,
-    Summary,
+    Overview,
+    Profile,
+    Chat,
+    History,
+    Celebration,
+    Share,
+    Settings,
+    Voices,
+    Memory,
 }
 
-impl Screen {
-    fn word(self) -> &'static str {
-        match self {
-            Screen::Setup => "setup",
-            Screen::Today => "today",
-            Screen::Settings => "settings",
-            Screen::Planning => "planning",
-            Screen::Plan => "plan",
-            Screen::Live => "live",
-            Screen::Summary => "summary",
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Confirm {
+    History,
+    All,
+    Memory,
 }
 
-/// What the planning thread says.
-enum PlanMsg {
-    Status(String),
-    /// The schema's JSON and the model's name, or the error code.
-    Answer(Result<(serde_json::Value, String), String>),
-}
-
-pub(crate) struct Planning {
-    rx: Receiver<PlanMsg>,
-    status: String,
-    /// Closes the question's connection, which cancels it on the Agent.
-    cancel: violet::agent::Cancel,
-}
-
-impl Drop for Planning {
-    /// Planning dropped (Cancel, or answered) lets go of the question.
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-/// How long planning waits for a cancelled voice batch to leave the
-/// connection, and before asking again after `busy`.
-const QUIET_WAIT: Duration = Duration::from_secs(2);
-const BUSY_WAIT: Duration = Duration::from_millis(1500);
-
-/// How far the coach's voice is.
+/// What stands over a screen.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) enum Voice {
-    Off,
-    Preparing { have: usize, want: usize },
-    Ready,
-    Unavailable(String),
+pub(crate) enum Sheet {
+    /// The microphone was refused.
+    Mic,
+    /// The call could not start: why, and the scripted coach offered.
+    Failed { reason: String },
+    Confirm(Confirm),
+    /// The plan as text, to copy.
+    PlanText,
+    /// The chat's menu.
+    ChatMenu,
 }
 
-/// What drives the Live screen: a real session, or a still picture of one (previews).
-pub(crate) enum Feed {
-    Session(Box<Session>),
-    Still(Box<View>),
+/// Asks the Mac's model (the Agent's `Ask`); a fake in the tests.
+pub(crate) type Asker = Arc<dyn Fn(&chat::Request) -> Result<String, Error> + Send + Sync>;
+
+/// A typed message on its way to a reply.
+pub(crate) struct Typing {
+    turn: Turn,
+    rx: Receiver<Result<String, Error>>,
+    pub verbs: words::Verbs,
+    turned: i64,
+    /// The tools this reply has used so far, in order.
+    pub tools: Vec<String>,
 }
 
-pub(crate) struct Live {
-    feed: Feed,
-    /// What the steppers say for the current set, and the step they were set for.
-    reps: u16,
-    load: Option<f32>,
-    for_step: Option<usize>,
-    /// The exercise whose effort is asked for now.
-    rating: Option<String>,
-    turn: u32,
+/// Work for the model after a call (or before the morning check-in).
+enum Work {
+    After(Job, chat::Request),
+    Overnight,
 }
 
-impl Live {
-    fn view(&self, now: u64) -> View {
-        match &self.feed {
-            Feed::Session(s) => s.view(now),
-            Feed::Still(v) => (**v).clone(),
-        }
-    }
-    fn session(&mut self) -> Option<&mut Session> {
-        match &mut self.feed {
-            Feed::Session(s) => Some(s),
-            Feed::Still(_) => None,
-        }
-    }
-    /// The work of the current step, when there is one.
-    fn work(&self, now: u64) -> Option<Work> {
-        match &self.feed {
-            Feed::Session(s) => s.view(now).step.and_then(|i| s.steps.get(i)).map(|st| st.work),
-            Feed::Still(v) => match v.phase {
-                Phase::Work { until_ms: None } => Some(Work::Reps { min: self.reps, max: self.reps }),
-                _ => None,
-            },
-        }
-    }
-    /// A new step: the steppers start from its target.
-    fn sync(&mut self, now: u64) {
-        let Feed::Session(s) = &self.feed else { return };
-        let step = s.view(now).step;
-        if step == self.for_step {
-            return;
-        }
-        self.for_step = step;
-        if let Some(st) = step.and_then(|i| s.steps.get(i)) {
-            self.reps = words::top_reps(&st.work).unwrap_or(0);
-            self.load = st.load;
-        }
-    }
+enum Running {
+    After(Job, Receiver<Result<String, Error>>),
+    Overnight(Turn, Receiver<Result<String, Error>>),
 }
 
-pub(crate) struct Summary {
-    log: SessionLog,
-    totals: Totals,
-    bests: Vec<Best>,
-    debrief: Option<String>,
-    asking: Option<Receiver<Option<String>>>,
-    /// Written to history already.
-    kept: bool,
-}
-
-/// The swap sheet: the exercise and what could stand in for it.
-pub(crate) struct Swap {
-    block: usize,
-    exercise: usize,
-    name: String,
-    options: Vec<(&'static str, String, String)>,
+/// The celebration on the screen: its card, and when it came (the ring's clock).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shown {
+    pub msg: u64,
+    pub c: Celebration,
+    pub at: f64,
 }
 
 /// A finger on the glass: where it came down, on what, and whether it moves the page.
@@ -194,61 +131,69 @@ struct Finger {
     y: f32,
     hit: Option<Hit>,
     drags: bool,
+    /// The composer has it.
+    typing: bool,
 }
 
 pub(crate) struct App {
-    screen: Screen,
-    profile: Profile,
-    /// The profile being set up or edited, and its page.
-    draft: Profile,
-    setup_page: usize,
-    editing: bool,
-    history: Vec<SessionLog>,
-    week: usize,
-    ask: model::Ask,
-    plan: Option<Plan>,
-    /// Where the plan came from, in a sentence.
-    note: String,
-    voice: Voice,
-    voice_rx: Option<voice::Fetch>,
-    /// Trainer's share of the Agent, between the voice and the questions.
-    lane: Arc<voice::Lane>,
-    planning: Option<Planning>,
-    live: Option<Live>,
-    summary: Option<Summary>,
-    swap: Option<Swap>,
-    /// The phone's city, for local dates.
-    city: usize,
-    /// A still clock (previews, tests); None: the real ones.
-    still: Option<u64>,
-    /// The steady clock's start: what drives the workout (`now`), so a step
-    /// of the wall clock (SNTP) never moves a countdown.
-    began: Instant,
-    /// A preview: what is shown is made up and nothing is kept.
-    preview: bool,
+    pub screen: Screen,
+    /// The screens under this one (Back goes there).
+    under: Vec<Screen>,
+    pub sheet: Option<Sheet>,
+    pub data: Data,
+    pub live: Live,
+    /// The zone, and a still instant (previews, tests); None: the wall clock.
+    zone: Clock,
+    pub still: Option<i64>,
+    asker: Asker,
+    pub typing: Option<Typing>,
+    /// A typed message that failed, said in the chat.
+    pub chat_error: Option<String>,
+    work: Vec<Work>,
+    running: Option<Running>,
+    pub compose: Compose,
+    /// The plan the Plan and Overview screens show; None: today's.
+    pub plan_id: Option<String>,
+    pub collapsed: Vec<u32>,
+    pub flash_at: Option<i64>,
+    /// Cards taken off the call's list (Done, Got it!).
+    pub hidden: Vec<u64>,
+    pub shown: Option<Shown>,
+    pub share_workout: bool,
+    pub share_on: words::Shown,
+    pub notice: Option<(String, i64)>,
+    /// What the scripted coach said last.
+    pub cue: Option<String>,
     engine: Option<Engine>,
-    cache: Option<voice::Cache>,
-    /// The stream that hears the headphone buttons.
-    remote: Option<File>,
-    woke: Option<Instant>,
-    /// A timer is shown at the top edge while Trainer is behind (for this step and phase).
-    timer: Option<(Option<usize>, u8)>,
-    in_front: bool,
+    held: bool,
+    /// The scripted coach's lines, rendered (48 kHz).
+    clips: HashMap<String, Vec<i16>>,
+    clips_rx: Option<Receiver<(String, Vec<i16>)>>,
+    /// Asking the person for the model and the microphone before a call, one after the other
+    /// (the answer to each, and whether the call is "just log").
+    asking: Option<(Receiver<Result<(), &'static str>>, bool)>,
+    clips_for: Option<String>,
+    /// The voice being heard: its index, and the demo on its way.
+    pub playing: Option<usize>,
+    preview_rx: Option<Receiver<Result<Vec<i16>, Error>>>,
+    thought_at: Option<Instant>,
+    /// What the top edge says now.
+    top_said: String,
+    pub in_front: bool,
     scroll: Scroll,
+    /// The list keeps its newest in view (the call's cards, the chat).
+    stick: bool,
     touch: Touch<Hit>,
     finger: Option<Finger>,
+    woke: Option<Instant>,
     seed: u64,
     damage: Rect,
-    ring_at: Instant,
+    seen: Option<layout::Page>,
 }
 
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
-
-/// Where the steady clock starts: far enough from 0 that a restored
-/// workout's stamps from before this start (Session::restore_at) stay positive.
-const STEADY_BASE: u64 = 1 << 42;
 
 fn nothing() -> Rect {
     Rect::new(0, 0, 0, 0)
@@ -263,279 +208,516 @@ fn area([x, y, w, h]: [f32; 4]) -> Rect {
     fp::bounds(x - 4.0, y - 4.0, w + 8.0, h + 8.0)
 }
 
+/// The model's answer as text: the JSON a schema asked for, else the words.
+fn answer_text(a: violet::agent::Answer) -> String {
+    match a.json {
+        Some(j) => to_serde(&j).to_string(),
+        None => a.text,
+    }
+}
+
+fn to_serde(j: &violet::agent::Json) -> serde_json::Value {
+    use violet::agent::Json;
+    match j {
+        Json::Null => serde_json::Value::Null,
+        Json::Bool(b) => (*b).into(),
+        Json::Number(n) => serde_json::Number::from_f64(*n).map_or(serde_json::Value::Null, serde_json::Value::Number),
+        Json::String(s) => s.clone().into(),
+        Json::Array(a) => a.iter().map(to_serde).collect(),
+        Json::Object(o) => serde_json::Value::Object(o.iter().map(|(k, v)| (k.clone(), to_serde(v))).collect()),
+    }
+}
+
+/// The phone's way of asking: the Agent's `Ask`.
+fn agent_asker() -> Asker {
+    Arc::new(|r: &chat::Request| r.ask().send().map(answer_text))
+}
+
+/// Whether the morning check-in is due (chat::morning_check_in's own test):
+/// after 6 am, once a day, for a thread that exists, nothing said since midnight.
+fn checkin_due(d: &Data, c: &Clock) -> bool {
+    let talk = |m: &&crate::data::Message| m.role != Role::Card;
+    c.wall().hour >= 6 && d.state.checkin_day != Some(c.today()) && d.chat.iter().any(|m| talk(&m)) && !d.chat.iter().filter(talk).any(|m| m.at >= c.midnight(c.today()))
+}
+
+/// The names of the tools a typed answer calls, read before the turn runs them.
+fn calls_in(text: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .and_then(|v| v.get("tool_calls").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
 impl App {
-    fn new(profile: Option<Profile>, history: Vec<SessionLog>, week: usize, now: u64) -> App {
-        let first = profile.is_none();
-        let profile = profile.unwrap_or_default();
-        let city = violet::sys("get time.city").trim().parse().unwrap_or(0);
+    pub(crate) fn new(data: Data, connector: Box<dyn live::Connector>, asker: Asker, zone: Clock) -> App {
+        let seed = zone.utc_ms as u64;
         App {
-            screen: if first { Screen::Setup } else { Screen::Today },
-            draft: profile.clone(),
-            ask: model::Ask { minutes: profile.minutes, ..model::Ask::default() },
-            week,
-            profile,
-            setup_page: 0,
-            editing: false,
-            history,
-            plan: None,
-            note: String::new(),
-            voice: Voice::Off,
-            voice_rx: None,
-            lane: Arc::default(),
-            planning: None,
-            live: None,
-            summary: None,
-            swap: None,
-            city,
+            screen: Screen::Today,
+            under: Vec::new(),
+            sheet: None,
+            data,
+            live: Live::new(connector),
+            zone,
             still: None,
-            began: Instant::now(),
-            preview: false,
+            asker,
+            typing: None,
+            chat_error: None,
+            work: Vec::new(),
+            running: None,
+            compose: Compose::new(),
+            plan_id: None,
+            collapsed: Vec::new(),
+            flash_at: None,
+            hidden: Vec::new(),
+            shown: None,
+            share_workout: false,
+            share_on: words::Shown::default(),
+            notice: None,
+            cue: None,
             engine: None,
-            cache: None,
-            remote: None,
-            woke: None,
-            timer: None,
+            held: false,
+            clips: HashMap::new(),
+            clips_rx: None,
+            asking: None,
+            clips_for: None,
+            playing: None,
+            preview_rx: None,
+            thought_at: None,
+            top_said: String::new(),
             in_front: true,
             scroll: Scroll::default(),
+            stick: false,
             touch: Touch::default(),
             finger: None,
-            seed: now,
+            woke: None,
+            seed,
             damage: everything(),
-            ring_at: Instant::now(),
+            seen: None,
         }
     }
 
-    /// The app as it was left: the profile, history, today's plan, and a workout in progress.
+    /// The app as it was left, on the phone: its files (a first version's
+    /// moved over), the Agent for calls and questions, and the morning's check-in.
     fn load() -> App {
-        let wall = wall_ms();
-        let history = store::load_history();
-        let week = history::this_week(&history, wall);
-        let mut app = App::new(store::load_profile(), history, week, wall);
-        let now = app.now();
-        if let Some(plan) = store::load_plan().filter(|p| wall.saturating_sub(p.created_ms) < TODAY_MS) {
-            app.ask = plan.ask.clone();
-            app.plan = Some(plan);
-        }
-        // One fetch: the workout's lines when one is resumed, else today's plan's.
-        let live = store::load_live();
-        if let Some(plan) = live.as_ref().map(|(p, _)| p).or(app.plan.as_ref()).cloned() {
-            app.prepare_voice(&plan);
-        }
-        if let Some((plan, snapshot)) = live {
-            match Session::restore_at(plan, &snapshot, now, wall) {
-                Some(s) if s.finished() => app.finish(s, now),
-                Some(s) => app.begin(s, Vec::new(), now),
-                None => store::save_live(None),
-            }
-        }
+        let zone = Clock::now();
+        let data = Data::open(Store::open(storage::default_dir()), &zone);
+        let mut app = App::new(data, Box::new(live::Agent), agent_asker(), zone);
+        app.opened();
         app
     }
 
-    /// The workout's clock: steady, ms since the app started (plus `STEADY_BASE`).
-    fn now(&self) -> u64 {
-        self.still.unwrap_or_else(|| STEADY_BASE + self.began.elapsed().as_millis() as u64)
+    /// On open: the check-in's overnight pass when it is due.
+    fn opened(&mut self) {
+        let c = self.clock();
+        let queued = self.work.iter().any(|w| matches!(w, Work::Overnight)) || matches!(self.running, Some(Running::Overnight(..)));
+        if !queued && checkin_due(&self.data, &c) {
+            self.work.push(Work::Overnight);
+        }
     }
 
-    /// The wall clock, for stamps, dates and plans' ages.
-    fn wall(&self) -> u64 {
-        self.still.unwrap_or_else(wall_ms)
+    /// Now, in the phone's zone.
+    pub fn clock(&self) -> Clock {
+        self.zone.with_ms(self.still.unwrap_or_else(wall_ms))
+    }
+
+    fn now(&self) -> i64 {
+        self.clock().utc_ms
     }
 
     /// The ring's clock, seconds.
     fn t(&self) -> f64 {
-        if self.still.is_some() {
-            1.0
-        } else {
-            fp::ring::clock()
+        match self.still {
+            Some(ms) => ms as f64 / 1000.0,
+            None => fp::ring::clock(),
         }
     }
 
     fn go(&mut self, screen: Screen) {
+        if screen == self.screen {
+            return;
+        }
+        self.under.push(self.screen);
+        if self.under.len() > 8 {
+            self.under.remove(0);
+        }
+        self.enter(screen);
+    }
+
+    fn enter(&mut self, screen: Screen) {
+        if self.screen == Screen::Chat && screen != Screen::Chat {
+            self.compose.close();
+        }
         self.screen = screen;
-        self.swap = None;
         self.scroll.reset();
+        self.stick = matches!(screen, Screen::Call | Screen::Chat);
         self.touch.rest();
         self.finger = None;
-        self.damage = everything();
+        if screen == Screen::Chat {
+            let c = self.clock();
+            chat::open(&mut self.data, &c);
+        }
+        self.redraw();
+    }
+
+    /// Back to the screen under this one (Today at the bottom).
+    fn back(&mut self) {
+        if self.sheet.take().is_some() {
+            self.redraw();
+            return;
+        }
+        let to = loop {
+            match self.under.pop() {
+                // (a call that has ended is not gone back to, nor a celebration that is done)
+                Some(Screen::Call) if !self.live.active() => continue,
+                Some(Screen::Celebration) if self.shown.is_none() => continue,
+                Some(s) if s != self.screen => break s,
+                Some(_) => continue,
+                None => break Screen::Today,
+            }
+        };
+        self.enter(to);
     }
 
     fn redraw(&mut self) {
         self.damage = everything();
     }
 
-    // ---------------------------------------------------------------- planning
+    fn feel(&self, kind: &'static str) {
+        if self.in_front && self.still.is_none() {
+            fp::feel::haptic(kind);
+        }
+    }
 
-    /// Ask Violet for today's plan; `change` says what to change about `previous`.
-    fn plan_now(&mut self, change: &str, previous: Option<&Plan>) {
-        let now = self.wall();
-        self.ask.change = change.into();
-        let req = match previous {
-            Some(p) => planner::revise(&self.profile, &self.ask, &self.history, p, now),
-            None => planner::request(&self.profile, &self.ask, &self.history, now),
-        };
-        // The voice for the plan being replaced stops, and none starts while Violet plans.
-        self.voice_rx = None;
-        let asking = self.lane.ask();
-        let lane = self.lane.clone();
-        let cancel = violet::agent::Cancel::new();
-        let stop = cancel.clone();
+    fn say(&mut self, text: &str) {
+        self.notice = Some((text.into(), self.now() + NOTICE_MS));
+        self.redraw();
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    fn engine(&mut self) -> Option<&Engine> {
+        if self.still.is_some() {
+            return None;
+        }
+        Some(self.engine.get_or_insert_with(Engine::start))
+    }
+
+    fn tone(&mut self, tone: Tone, urgent: bool) {
+        if let Some(e) = self.engine() {
+            e.send(Cmd::Play { clip: None, tone: Some(tone), urgent });
+        }
+    }
+
+    /// The stream stays open for the whole call: Trainer keeps running behind.
+    fn hold(&mut self, on: bool) {
+        if on == self.held {
+            return;
+        }
+        self.held = on;
+        if let Some(e) = self.engine() {
+            e.send(Cmd::Hold(on));
+        }
+    }
+
+    /// The scripted coach's lines for the plan in progress, rendered once.
+    fn fetch_clips(&mut self) {
+        if self.still.is_some() {
+            return;
+        }
+        let Some(plan) = self.live_plan().cloned() else { return };
+        if self.clips_for.as_deref() == Some(plan.id.as_str()) {
+            return;
+        }
+        self.clips_for = Some(plan.id.clone());
+        let lines: Vec<String> = crate::fallback::lines(&plan.board).into_iter().filter(|l| !self.clips.contains_key(l)).take(violet::agent::SPEAK_LINES).collect();
+        if lines.is_empty() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _asking = asking;
-            lane.wait_quiet(QUIET_WAIT);
-            let ask = violet::agent::Ask::new(&req.prompt).system(&req.system).schema(&req.schema).max_tokens(req.max_tokens);
-            let status = tx.clone();
-            let answer = voice::ask_retrying(
-                || {
-                    ask.send_cancellable(
-                        |words| {
-                            let _ = status.send(PlanMsg::Status(words.to_string()));
-                        },
-                        &stop,
-                    )
+            let asked = lines.clone();
+            let _ = violet::agent::Speak::new(lines).send_with(
+                |c| {
+                    let pcm: Vec<i16> = c.mulaw.iter().map(|&b| audio::mulaw(b)).collect();
+                    if let Some(line) = asked.get(c.index) {
+                        let _ = tx.send((line.clone(), audio::upsample(&pcm)));
+                    }
                 },
-                BUSY_WAIT,
-                &stop,
+                |_| {},
             );
-            let answer = answer.map_err(|e| e.code).and_then(|a| {
-                let json = a.json.as_ref().map(words::to_serde).or_else(|| serde_json::from_str(&a.text).ok());
-                json.map(|j| (j, a.model)).ok_or_else(|| "invalid".to_string())
-            });
-            let _ = tx.send(PlanMsg::Answer(answer));
         });
-        self.planning = Some(Planning { rx, status: "Asking Violet".into(), cancel });
-        self.go(Screen::Planning);
+        self.clips_rx = Some(rx);
     }
 
-    /// What the planning thread said since the last look.
-    fn planning_news(&mut self) {
-        let Some(p) = self.planning.as_mut() else { return };
-        let mut answer = None;
-        loop {
-            match p.rx.try_recv() {
-                Ok(PlanMsg::Status(s)) if !s.trim().is_empty() => {
-                    p.status = s.trim().to_string();
-                    self.damage = everything();
-                }
-                Ok(PlanMsg::Status(_)) => {}
-                Ok(PlanMsg::Answer(a)) => {
-                    answer = Some(a);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    answer = Some(Err("failed".into()));
-                    break;
+    /// The demo line, for the voices screen.
+    fn preview(&mut self, i: usize) {
+        self.playing = Some(i);
+        if self.still.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pcm = Vec::new();
+            let got = violet::agent::Speak::new(vec![words::VOICE_DEMO.into()]).send_with(|c| pcm.extend(c.mulaw.iter().map(|&b| audio::mulaw(b))), |_| {});
+            let _ = tx.send(got.map(|_| audio::upsample(&pcm)));
+        });
+        self.preview_rx = Some(rx);
+    }
+
+    // ---------------------------------------------------------------- the call
+
+    /// The one call key.
+    fn call_key(&mut self) {
+        let c = self.clock();
+        match self.live.status {
+            Status::Connecting { .. } | Status::Retry { .. } => {
+                let ups = self.live.cancel(&mut self.data);
+                self.updates(ups);
+                if self.screen == Screen::Call {
+                    self.back();
                 }
             }
+            _ if self.live.active() => self.go(Screen::Call),
+            _ => self.start_call(&c, false),
         }
-        let Some(answer) = answer else { return };
-        self.planning = None;
-        let now = self.wall();
-        let planned = match answer {
-            Ok((json, model)) => match planner::parse(&json, &self.profile, &self.ask, &model, now) {
-                Ok(plan) => Ok((plan, if model.is_empty() { "Planned by Violet.".to_string() } else { format!("Planned by Violet with {model}.") })),
-                Err(_) => Err("invalid".to_string()),
-            },
-            Err(code) => Err(code),
-        };
-        let (plan, note) = planned.unwrap_or_else(|code| {
-            self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (planner::local(&self.profile, &self.ask, &self.history, now, self.seed), words::fallback_note(&code))
-        });
-        fp::feel::haptic("success");
-        self.note = note;
-        self.show_plan(plan);
     }
 
-    /// A plan to look at: kept, and its coach's lines prepared meanwhile.
-    fn show_plan(&mut self, plan: Plan) {
-        store::save_plan(Some(&plan));
-        self.prepare_voice(&plan);
-        self.plan = Some(plan);
-        if self.screen != Screen::Plan {
-            self.go(Screen::Plan);
+    fn start_call(&mut self, c: &Clock, just_log: bool) {
+        // On the phone, ask for the model and the microphone first, one prompt at a time and
+        // waiting for each answer: `consent` does not wait, and a second prompt asked while the
+        // first is up is refused ("not now"), which would end the call before it starts.
+        if self.still.is_none() {
+            if self.asking.is_some() {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(ask_ahead(&["llm", "mic"]));
+            });
+            self.asking = Some((rx, just_log));
+            self.redraw();
+            return;
+        }
+        self.start_call_now(c, just_log);
+    }
+
+    fn start_call_now(&mut self, c: &Clock, just_log: bool) {
+        self.compose.close();
+        let ups = self.live.start(&mut self.data, c, just_log);
+        self.go(Screen::Call);
+        self.updates(ups);
+    }
+
+    /// A new voice while a call is up: the call rejoins in it, keeping the
+    /// timers, the persona, the plan in progress and the log.
+    fn restart_for_voice(&mut self) {
+        let c = self.clock();
+        let ups = self.live.restart(&mut self.data, &c);
+        self.updates(ups);
+    }
+
+    /// What the call said happened.
+    pub(crate) fn updates(&mut self, ups: Vec<Update>) {
+        if ups.is_empty() {
+            return;
+        }
+        let now = self.now();
+        for u in ups {
+            match u {
+                Update::Connecting | Update::Phase { .. } | Update::User { .. } | Update::Coach { .. } | Update::IntakeChanged | Update::Lost => {}
+                Update::Ready { .. } => {
+                    self.feel("success");
+                    self.hold(true);
+                }
+                Update::PlanChanged(_) => self.flash_at = Some(now),
+                Update::Logged(_) => {
+                    self.tone(Tone::Done, false);
+                    self.feel("success");
+                    self.stick = self.screen == Screen::Call;
+                }
+                Update::Celebrate(c) => {
+                    let msg = self.data.chat.iter().rev().find(|m| matches!(&m.card, Some(Card::Celebration(_)))).map_or(0, |m| m.id);
+                    self.shown = Some(Shown { msg, c, at: self.t() });
+                    self.tone(Tone::Finish, false);
+                    self.feel("success");
+                    self.go(Screen::Celebration);
+                }
+                Update::TimerStarted => self.feel("tick"),
+                Update::TimerFinished { .. } => {
+                    // The chime is the phone's own; the coach hears a nudge.
+                    self.tone(Tone::Done, true);
+                    self.feel("success");
+                }
+                Update::Thinking(on) => self.thought_at = on.then(Instant::now),
+                Update::Notice(text) => self.say(&text),
+                Update::Failed { reason, code } => {
+                    self.sheet = Some(if matches!(code.as_str(), "mic_denied" | "denied") { Sheet::Mic } else { Sheet::Failed { reason } });
+                    self.feel("warning");
+                }
+                Update::Rejoined => self.say("Back with your coach."),
+                Update::Say(cue) => {
+                    self.fetch_clips();
+                    let clip = self.clips.get(&cue.text).cloned();
+                    if clip.is_some() || cue.tone.is_some() {
+                        if let Some(e) = self.engine() {
+                            e.send(Cmd::Play { clip, tone: cue.tone, urgent: false });
+                        }
+                    }
+                    self.cue = Some(cue.text);
+                    self.hold(true);
+                }
+                Update::Ended { .. } => {
+                    self.hold(false);
+                    self.thought_at = None;
+                    self.cue = None;
+                    self.hidden.clear();
+                    if self.still.is_none() {
+                        top::live(None);
+                    }
+                    self.top_said.clear();
+                    for (job, req) in chat::jobs(&self.data) {
+                        self.work.push(Work::After(job, req));
+                    }
+                    if matches!(self.screen, Screen::Call) && self.sheet.is_none() {
+                        // (to the screen under the call: Today, or the chat)
+                        self.back();
+                    }
+                }
+            }
         }
         self.redraw();
     }
 
-    /// Have the coach's lines for `plan` rendered (those already kept cost
-    /// nothing): for a new plan, and for one kept from before a restart,
-    /// whose clips may have been only in memory.
-    fn prepare_voice(&mut self, plan: &Plan) {
-        self.voice_rx = None;
-        self.voice = Voice::Off;
-        if self.profile.voice {
-            let lane = self.lane.clone();
-            let cache = self.cache.get_or_insert_with(|| voice::Cache::open(lane));
-            let lines = coach::lines(plan, &self.profile);
-            cache.tidy(&lines, VOICE_BYTES);
-            self.voice = Voice::Preparing { have: 0, want: lines.len() };
-            self.voice_rx = Some(cache.fetch(lines));
+    // ---------------------------------------------------------------- typed chat and the model's jobs
+
+    fn ask(&self, req: chat::Request) -> Receiver<Result<String, Error>> {
+        let (tx, rx) = mpsc::channel();
+        let asker = self.asker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(asker(&req));
+        });
+        rx
+    }
+
+    /// A typed message (or a quick action): stored at once, then asked.
+    pub(crate) fn send(&mut self, text: &str) {
+        if self.typing.is_some() || text.trim().is_empty() {
+            return;
+        }
+        let c = self.clock();
+        self.chat_error = None;
+        let (turn, req) = Turn::new(&mut self.data, &c, text);
+        let rx = self.ask(req);
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.typing = Some(Typing { turn, rx, verbs: words::Verbs::new(self.seed), turned: c.utc_ms, tools: Vec::new() });
+        self.keep_awake(true);
+        self.go(Screen::Chat);
+        self.stick = true;
+        self.redraw();
+    }
+
+    fn typing_news(&mut self) {
+        let c = self.clock();
+        let now = c.utc_ms;
+        let Some(t) = self.typing.as_mut() else { return };
+        if now - t.turned >= words::VERB_EVERY_MS as i64 {
+            t.verbs.turn();
+            t.turned = now;
+            self.damage = everything();
+        }
+        let got = match t.rx.try_recv() {
+            Ok(g) => g,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Error { code: "failed".into(), message: String::new() }),
+        };
+        if let Ok(text) = &got {
+            t.tools.extend(calls_in(text));
+        }
+        let step = t.turn.answer(&mut self.data, &c, got.as_deref().map_err(|e| e));
+        match step {
+            Step::Ask(req) => {
+                let rx = self.ask(req);
+                if let Some(t) = self.typing.as_mut() {
+                    t.rx = rx;
+                }
+            }
+            Step::Done { reply, tools } => {
+                self.typing = None;
+                self.keep_awake(false);
+                if tools.iter().any(|t| t == crate::tools::CREATE_WORKOUT || t == crate::tools::WORKOUT_COMMAND) {
+                    self.flash_at = Some(c.utc_ms);
+                }
+                if !self.in_front || self.screen != Screen::Chat {
+                    self.data.state.unread += 1;
+                    self.data.save_state();
+                }
+                if !self.in_front && self.still.is_none() {
+                    let _ = violet::sys(&format!("notify Trainer has responded: {}", chat::preview(&reply)));
+                }
+                self.stick = self.screen == Screen::Chat;
+            }
+            Step::Failed(why) => {
+                self.typing = None;
+                self.keep_awake(false);
+                self.chat_error = Some(why);
+            }
+        }
+        self.redraw();
+    }
+
+    /// One job at a time, never during a call.
+    fn work_news(&mut self) {
+        let c = self.clock();
+        match self.running.take() {
+            Some(Running::After(job, rx)) => match rx.try_recv() {
+                Ok(got) => chat::job_done(&mut self.data, &job, got.as_deref().map_err(|e| e)),
+                Err(mpsc::TryRecvError::Empty) => self.running = Some(Running::After(job, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            },
+            Some(Running::Overnight(mut turn, rx)) => match rx.try_recv() {
+                Ok(got) => match turn.answer(&mut self.data, &c, got.as_deref().map_err(|e| e)) {
+                    Step::Ask(req) => {
+                        let rx = self.ask(req);
+                        self.running = Some(Running::Overnight(turn, rx));
+                    }
+                    Step::Done { .. } | Step::Failed(_) => self.check_in(),
+                },
+                Err(mpsc::TryRecvError::Empty) => self.running = Some(Running::Overnight(turn, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => self.check_in(),
+            },
+            None => {}
+        }
+        if self.running.is_some() || self.live.active() || self.work.is_empty() {
+            return;
+        }
+        match self.work.remove(0) {
+            Work::After(job, req) => {
+                let rx = self.ask(req);
+                self.running = Some(Running::After(job, rx));
+            }
+            Work::Overnight => {
+                let (turn, req) = Turn::overnight(&self.data, &c);
+                let rx = self.ask(req);
+                self.running = Some(Running::Overnight(turn, rx));
+            }
         }
     }
 
-    fn voice_news(&mut self) {
-        let Some(rx) = self.voice_rx.as_ref().map(|f| &f.rx) else { return };
-        let mut seen = None;
-        loop {
-            match rx.try_recv() {
-                Ok(p) => seen = Some(p),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.voice_rx = None;
-                    break;
-                }
+    /// After the overnight pass: the fixed line, unread, and a notification when behind.
+    fn check_in(&mut self) {
+        let c = self.clock();
+        if chat::morning_check_in(&mut self.data, &c) {
+            if !self.in_front && self.still.is_none() {
+                let _ = violet::sys(&format!("notify Message from Your Trainer: {}", chat::CHECK_IN));
             }
-        }
-        let Some(p) = seen else { return };
-        self.voice = match p {
-            Progress::Ready { have, want } if have >= want => Voice::Ready,
-            Progress::Ready { have, want } => Voice::Preparing { have, want },
-            Progress::Unavailable(why) => Voice::Unavailable(why),
-            Progress::Done => Voice::Ready,
-        };
-        if !matches!(self.voice, Voice::Preparing { .. }) {
-            self.voice_rx = None;
-            if let (Voice::Ready, Some(cache), Some(plan)) = (&self.voice, &self.cache, &self.plan) {
-                cache.tidy(&coach::lines(plan, &self.profile), VOICE_BYTES);
-            }
-        }
-        if self.screen == Screen::Plan {
             self.redraw();
         }
     }
 
-    // ---------------------------------------------------------------- the workout
-
-    fn start(&mut self) {
-        let Some(plan) = self.plan.clone() else { return };
-        let now = self.now();
-        let mut s = Session::new(plan, now);
-        let events = s.start(now);
-        self.begin(s, events, now);
-    }
-
-    /// A workout runs: the audio stays open, the CPU awake, the headphone buttons heard.
-    fn begin(&mut self, s: Session, events: Vec<Event>, now: u64) {
-        if self.cache.is_none() && self.profile.voice {
-            self.cache = Some(voice::Cache::open(self.lane.clone()));
-        }
-        let engine = self.engine.get_or_insert_with(Engine::start);
-        engine.send(Cmd::Hold(true));
-        self.keep_awake(true);
-        if self.profile.headset_controls {
-            self.listen_to_headset(0);
-        }
-        let mut live = Live { feed: Feed::Session(Box::new(s)), reps: 0, load: None, for_step: None, rating: None, turn: 0 };
-        live.sync(now);
-        self.live = Some(live);
-        self.go(Screen::Live);
-        self.happened(events, now);
-        self.save_live();
-    }
-
     fn keep_awake(&mut self, on: bool) {
+        if self.still.is_some() {
+            return;
+        }
         if on {
             if self.woke.is_none_or(|t| t.elapsed() >= WAKE_EVERY) {
                 let _ = violet::sys("wakelock 1");
@@ -546,455 +728,317 @@ impl App {
         }
     }
 
-    /// Hear play/pause and next from headphones (a stream that only listens).
-    fn listen_to_headset(&mut self, token: i32) {
-        if self.remote.is_none() {
-            self.remote = std::fs::OpenOptions::new().write(true).open("/dev/violet/audio").ok();
-        }
-        if let Some(f) = &self.remote {
-            if !device::media_controls(f, token) {
-                self.remote = None;
-            }
-        }
-    }
-
-    fn save_live(&mut self) {
-        let (now, wall) = (self.now(), self.wall());
-        if let Some(Live { feed: Feed::Session(s), .. }) = &mut self.live {
-            s.set_wall(now, wall);
-            store::save_live(Some((&s.plan, &s.snapshot())));
-        }
-    }
-
-    /// What the session said happened: the coach says it, the screen follows.
-    fn happened(&mut self, events: Vec<Event>, now: u64) {
-        if events.is_empty() {
-            return;
-        }
-        let Some(live) = self.live.as_mut() else { return };
-        let Feed::Session(s) = &live.feed else { return };
-        let mut save = false;
-        let mut finished = false;
-        for e in &events {
-            match e {
-                Event::HowWasIt { exercise_name } => live.rating = Some(exercise_name.clone()),
-                Event::Begin { .. } => live.rating = None,
-                Event::Go => {
-                    fp::feel::haptic("commit");
-                }
-                Event::Finished => finished = true,
-                _ => {}
-            }
-            save |= matches!(e, Event::Begin { .. } | Event::Rest { .. } | Event::HowWasIt { .. } | Event::Finished);
-            if let Some(line) = coach::say(e, s, &self.profile, live.turn) {
-                live.turn += 1;
-                let clip = if self.profile.voice { self.cache.as_ref().and_then(|c| c.clip(&line.text)) } else { None };
-                if clip.is_some() || line.tone.is_some() {
-                    if let Some(engine) = &self.engine {
-                        engine.send(Cmd::Play { clip, tone: line.tone, urgent: line.urgent });
-                    }
-                }
-            }
-        }
-        live.sync(now);
-        if save {
-            self.save_live();
-        }
-        if finished {
-            if let Some(Live { feed: Feed::Session(s), .. }) = self.live.take() {
-                self.finish(*s, now);
-            }
-        } else {
-            self.redraw();
-        }
-    }
-
-    /// The workout is over (done, or ended early): the summary, and Violet's few words.
-    fn finish(&mut self, mut s: Session, now: u64) {
-        s.set_wall(now, self.wall());
-        let log = s.log(now);
-        self.live = None;
-        self.wind_down();
-        if log.sets.iter().all(|x| x.skipped) {
-            // nothing was done: nothing to keep
-            store::save_live(None);
-            self.go(if self.plan.is_some() { Screen::Plan } else { Screen::Today });
-            return;
-        }
-        store::save_live(Some((&s.plan, &s.snapshot())));
-        let totals = history::totals(&log);
-        let bests = history::bests(&self.history, &log);
-        let prompt = words::debrief_prompt(&log, &totals, &bests);
-        let asking = self.lane.ask();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _asking = asking;
-            let ask = violet::agent::Ask::new(&prompt).system(words::DEBRIEF_SYSTEM).max_tokens(160);
-            let answer = voice::ask_retrying(|| ask.send(), BUSY_WAIT, &violet::agent::Cancel::new());
-            let _ = tx.send(answer.ok().map(|a| a.text.trim().to_string()).filter(|t| !t.is_empty()));
-        });
-        fp::feel::haptic("success");
-        self.summary = Some(Summary { log, totals, bests, debrief: None, asking: Some(rx), kept: false });
-        self.go(Screen::Summary);
-    }
-
-    /// The audio, the wake lock, the headphone buttons and the top edge's timer let go.
-    fn wind_down(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.send(Cmd::Hold(false));
-        }
-        self.keep_awake(false);
-        self.remote = None;
-        if self.timer.take().is_some() {
-            top::live(None);
-        }
-    }
-
-    fn debrief_news(&mut self) {
-        let Some(sum) = self.summary.as_mut() else { return };
-        let Some(rx) = sum.asking.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(words) => {
-                sum.debrief = words;
-                sum.asking = None;
-            }
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => sum.asking = None,
-        }
-        self.keep_summary();
-        self.redraw();
-    }
-
-    /// The session goes into history once, with Violet's words when they came.
-    fn keep_summary(&mut self) {
-        let Some(sum) = self.summary.as_mut() else { return };
-        if sum.kept || self.preview {
-            return;
-        }
-        sum.kept = true;
-        let mut log = sum.log.clone();
-        log.debrief = sum.debrief.clone();
-        store::append_history(&log);
-        store::save_live(None);
-        store::save_plan(None);
-        self.history.push(log);
-        self.week = history::this_week(&self.history, self.wall());
-        self.plan = None;
-    }
-
-    /// Done with the set: reps work logs the steppers, timed work ends early, a rest ends.
-    fn done(&mut self, reps: Option<u16>, load: Option<f32>) {
-        let now = self.now();
-        let Some(live) = self.live.as_mut() else { return };
-        let (r, l) = (live.reps, live.load);
-        let timed = live.work(now).is_some_and(|w| w.is_timed());
-        let Some(s) = live.session() else { return };
-        let events = match s.view(now).phase {
-            Phase::Ready => s.start(now),
-            Phase::Rest { .. } => s.skip_rest(now),
-            Phase::Paused | Phase::Done => return,
-            _ if timed => s.done(now, None, load.or(l)),
-            _ => s.done(now, reps.or(Some(r)), load.or(l)),
-        };
-        fp::feel::haptic("commit");
-        self.happened(events, now);
-        self.save_live();
-    }
-
-    /// Something that changes the session: what it says happens.
-    fn with_session(&mut self, act: impl FnOnce(&mut Session, u64) -> Vec<Event>) -> bool {
-        let now = self.now();
-        let Some(s) = self.live.as_mut().and_then(Live::session) else { return false };
-        let events = act(s, now);
-        self.happened(events, now);
-        self.save_live();
-        self.redraw();
-        true
-    }
-
-    fn end(&mut self) {
-        let now = self.now();
-        if let Some(Live { feed: Feed::Session(s), .. }) = self.live.take() {
-            self.finish(*s, now);
-        }
-    }
-
-    fn step_reps(&mut self, by: i8) {
-        if let Some(live) = self.live.as_mut() {
-            live.reps = (i32::from(live.reps) + i32::from(by)).clamp(0, 500) as u16;
-            fp::feel::haptic("tick");
-        }
-    }
-
-    fn step_load(&mut self, by: i8) {
-        let units = self.profile.units;
-        if let Some(live) = self.live.as_mut() {
-            let now = live.load.unwrap_or(0.0) + f32::from(by) * units.step();
-            live.load = (now > 0.0).then_some(now);
-            let load = live.load;
-            if let Some(s) = live.session() {
-                s.set_target(None, load);
-            }
-            fp::feel::haptic("tick");
-        }
-    }
-
-    fn rate(&mut self, i: usize) {
-        let Some(live) = self.live.as_mut() else { return };
-        let Some(name) = live.rating.take() else { return };
-        if let (Some(s), Some(&e)) = (live.session(), Effort::ALL.get(i)) {
-            s.rate(&name, e);
-        }
-        fp::feel::haptic("press");
-        self.save_live();
-        self.redraw();
-    }
-
     // ---------------------------------------------------------------- what a finger chose
 
-    fn act(&mut self, hit: Hit) {
+    /// The plan the Plan and Overview screens show.
+    pub(crate) fn shown_plan(&self) -> Option<&crate::data::Plan> {
+        let c = self.clock();
+        match &self.plan_id {
+            Some(id) => self.data.plan(id),
+            None => self.live_plan().or_else(|| self.data.today_plan(&c)),
+        }
+    }
+
+    /// The plan of the workout in progress.
+    pub(crate) fn live_plan(&self) -> Option<&crate::data::Plan> {
+        self.data.state.live.as_ref().and_then(|l| l.plan.as_deref()).and_then(|id| self.data.plan(id))
+    }
+
+    /// Whether touches on the shown plan mark it (today's workout, or the one in progress).
+    pub(crate) fn plan_takes_touches(&self) -> bool {
+        let c = self.clock();
+        let Some(shown) = self.shown_plan().map(|p| p.id.clone()) else { return false };
+        self.live_plan().map(|p| &p.id) == Some(&shown) || self.data.today_plan(&c).map(|p| &p.id) == Some(&shown)
+    }
+
+    pub(crate) fn act(&mut self, hit: Hit) {
+        let c = self.clock();
         match hit {
-            Hit::Back => self.back(),
-            Hit::Next => self.next(),
+            Hit::Back | Hit::Away => self.back(),
             Hit::Settings => self.go(Screen::Settings),
-            Hit::EditProfile => {
-                self.draft = self.profile.clone();
-                self.setup_page = 0;
-                self.editing = true;
-                self.go(Screen::Setup);
+            Hit::Call => self.call_key(),
+            Hit::JustLog => {
+                if !self.live.active() {
+                    self.start_call(&c, true);
+                }
             }
-            Hit::Pick(g, i) => self.pick(g, i),
-            Hit::Toggle(t) => {
-                let p = if self.screen == Screen::Setup { &mut self.draft } else { &mut self.profile };
-                match t {
-                    Toggle::Voice => p.voice = !p.voice,
-                    Toggle::Headset => p.headset_controls = !p.headset_controls,
+            Hit::Quick(i) => {
+                if let Some((_, message)) = chat::QUICK_ACTIONS.get(i) {
+                    self.feel("tick");
+                    self.send(message);
                 }
-                if self.screen == Screen::Settings {
-                    store::save_profile(&self.profile);
-                }
+            }
+            Hit::OpenChat => self.go(Screen::Chat),
+            Hit::OpenHistory => self.go(Screen::History),
+            Hit::OpenProfile => self.go(Screen::Profile),
+            Hit::OpenOverview => {
+                self.plan_id = None;
+                self.go(Screen::Overview);
+            }
+            Hit::OpenPlan(msg) => {
+                self.plan_id = self.data.chat.iter().find(|m| m.id == msg).and_then(|m| match &m.card {
+                    Some(Card::Workout { plan }) => Some(plan.clone()),
+                    _ => None,
+                });
+                self.feel("tick");
+                self.go(Screen::Plan);
+            }
+            Hit::Mute => {
+                let on = !self.live.muted;
+                self.live.mute(on);
+                self.feel("tick");
                 self.redraw();
             }
-            Hit::PlanIt => self.plan_now("", None),
-            Hit::OpenPlan => self.go(Screen::Plan),
-            Hit::Cancel => {
-                // Dropping it closes the question's connection.
-                self.planning = None;
-                // Planning stopped the voice: the kept plan's comes back (kept lines cost nothing).
-                if let Some(plan) = self.plan.clone() {
-                    if self.voice != Voice::Ready {
-                        self.prepare_voice(&plan);
+            Hit::End => {
+                let ups = self.live.end(&mut self.data);
+                self.updates(ups);
+            }
+            Hit::TimerDismiss => {
+                self.live.timer_dismiss();
+                self.feel("press");
+            }
+            Hit::TimerPause => {
+                self.live.timer_pause(&c);
+                self.feel("press");
+            }
+            Hit::TimerStart => {
+                self.live.timer_resume(&c);
+                self.feel("tick");
+            }
+            Hit::TimerReset => {
+                self.live.timer_reset();
+                self.feel("tick");
+            }
+            Hit::TouchDone => {
+                let ups = self.live.touch_done(&mut self.data, &c, None, None, None);
+                self.feel("commit");
+                self.updates(ups);
+            }
+            Hit::TouchSkip => {
+                let ups = self.live.touch_skip(&mut self.data, &c, None);
+                self.feel("press");
+                self.updates(ups);
+            }
+            Hit::Interrupt => self.live.interrupt(),
+            Hit::DeleteEntry(id) => {
+                let ups = self.live.delete_entry(&mut self.data, &c, id);
+                self.tone(Tone::Tick, false);
+                self.updates(ups);
+                self.redraw();
+            }
+            Hit::WelcomeGotIt(msg) => {
+                self.live.welcome_dismissed(&mut self.data);
+                self.hidden.push(msg);
+                self.redraw();
+            }
+            Hit::CelebrationShare(msg) => {
+                let c = self.data.chat.iter().find(|m| m.id == msg).and_then(|m| match &m.card {
+                    Some(Card::Celebration(c)) => Some(c.clone()),
+                    _ => None,
+                });
+                if let Some(c) = c.or_else(|| self.live.celebration().cloned()) {
+                    if self.shown.as_ref().is_none_or(|s| s.msg != msg) {
+                        // (from the chat: no confetti again)
+                        self.shown = Some(Shown { msg, c, at: self.t() - 10.0 });
                     }
-                }
-                self.go(if self.plan.is_some() { Screen::Plan } else { Screen::Today });
-            }
-            Hit::Start => {
-                if self.screen == Screen::Live {
-                    self.done(None, None);
-                } else {
-                    self.start();
+                    self.share_workout = false;
+                    self.go(Screen::Share);
                 }
             }
-            Hit::Easier | Hit::Harder => {
-                if let Some(plan) = &self.plan {
-                    let plan = planner::adjust(plan, hit == Hit::Harder, &self.profile);
-                    self.show_plan(plan);
-                }
+            Hit::CelebrationDone(msg) => {
+                self.hidden.push(msg);
+                self.finish_celebration();
             }
-            Hit::NewPlan => {
-                let previous = self.plan.clone();
-                self.plan_now("A different workout: other exercises, the same focus and length", previous.as_ref());
+            Hit::ShareAchievement => {
+                self.share_workout = false;
+                self.go(Screen::Share);
             }
-            Hit::Exercise(b, e) => self.offer_swap(b, e),
-            Hit::SwapPick(i) => {
-                if let (Some(sw), Some(plan)) = (self.swap.take(), &self.plan) {
-                    if let Some((id, _, _)) = sw.options.get(i) {
-                        let plan = planner::swap(plan, sw.block, sw.exercise, id, &self.profile, &self.history);
-                        self.show_plan(plan);
-                    }
-                }
-                self.redraw();
-            }
-            Hit::SwapKeep | Hit::Away => {
-                self.swap = None;
-                self.redraw();
-            }
-            Hit::Done => self.done(None, None),
-            Hit::Skip => {
-                self.with_session(|s, now| s.skip(now));
-            }
-            Hit::SkipExercise => {
-                self.with_session(|s, now| s.skip_exercise(now));
-            }
-            Hit::Pause => {
-                self.with_session(|s, now| if s.view(now).phase == Phase::Paused { s.resume(now) } else { s.pause(now) });
-            }
-            Hit::Resume => {
-                self.with_session(|s, now| s.resume(now));
-            }
-            Hit::End => self.end(),
-            Hit::AddRest => {
-                self.with_session(|s, now| s.add_rest(now, 30));
-            }
-            Hit::Reps(by) => self.step_reps(by),
-            Hit::Load(by) => self.step_load(by),
-            Hit::Effort(i) => self.rate(i),
             Hit::Finish => {
-                self.keep_summary();
-                self.summary = None;
-                self.go(Screen::Today);
+                let msg = self.shown.as_ref().map_or(0, |s| s.msg);
+                self.hidden.push(msg);
+                self.finish_celebration();
             }
-        }
-    }
-
-    fn back(&mut self) {
-        match self.screen {
-            Screen::Setup if self.setup_page > 0 => {
-                self.setup_page -= 1;
-                self.scroll.reset();
+            Hit::ShareTab(workout) => {
+                self.share_workout = workout && self.shown_plan().is_some();
                 self.redraw();
             }
-            Screen::Setup => {
-                self.editing = false;
-                self.go(Screen::Settings);
+            Hit::ShareToggle(i) => {
+                self.share_on.flip(self.share_workout, i);
+                self.redraw();
             }
-            Screen::Settings | Screen::Plan => self.go(Screen::Today),
-            _ => {}
-        }
-    }
-
-    fn next(&mut self) {
-        if self.setup_page < screens::SETUP_PAGES - 1 {
-            self.setup_page += 1;
-            self.scroll.reset();
-            self.redraw();
-            return;
-        }
-        self.profile = self.draft.clone();
-        if !self.profile.equipment.contains(&model::Equipment::Bodyweight) {
-            self.profile.equipment.insert(0, model::Equipment::Bodyweight);
-        }
-        store::save_profile(&self.profile);
-        self.ask.minutes = self.profile.minutes;
-        self.go(if self.editing { Screen::Settings } else { Screen::Today });
-        self.editing = false;
-    }
-
-    fn pick(&mut self, g: Group, i: usize) {
-        fp::feel::haptic("tick");
-        fn flip<T: PartialEq + Copy>(list: &mut Vec<T>, v: T) {
-            if let Some(at) = list.iter().position(|x| *x == v) {
-                list.remove(at);
-            } else {
-                list.push(v);
-            }
-        }
-        let d = &mut self.draft;
-        match g {
-            Group::Goal => d.goal = model::Goal::ALL[i],
-            Group::Experience => d.experience = model::Experience::ALL[i],
-            Group::Equipment => flip(&mut d.equipment, model::Equipment::ALL[i]),
-            Group::Minutes => d.minutes = LENGTHS[i],
-            Group::Days => d.days_per_week = i as u8 + 1,
-            Group::Limits => flip(&mut d.limits, model::Limit::ALL[i]),
-            Group::Units => {
-                let units = if i == 0 { model::Units::Lb } else { model::Units::Kg };
-                if self.screen == Screen::Settings {
-                    self.profile.units = units;
-                    store::save_profile(&self.profile);
+            Hit::Copy => {
+                let text = self.copy_text();
+                if self.still.is_some() || violet::clip::copy(&text).is_ok() {
+                    self.say("Copied.");
                 } else {
-                    d.units = units;
+                    self.say("Could not copy it.");
+                }
+                if matches!(self.sheet, Some(Sheet::PlanText)) {
+                    self.sheet = None;
                 }
             }
-            Group::Focus => self.ask.focus = model::Focus::ALL[i],
-            Group::Length => self.ask.minutes = LENGTHS[i],
-            Group::Energy => self.ask.energy = model::Energy::ALL[i],
+            Hit::Section(id) => {
+                if let Some(i) = self.collapsed.iter().position(|&x| x == id) {
+                    self.collapsed.remove(i);
+                } else {
+                    self.collapsed.push(id);
+                }
+                self.feel("tick");
+                self.redraw();
+            }
+            Hit::SetBox(task, iteration, step) => self.set_box(task, iteration, step),
+            Hit::SharePlan => {
+                self.sheet = Some(Sheet::PlanText);
+                self.redraw();
+            }
+            Hit::Send => {
+                if let Some(text) = self.compose.take() {
+                    self.send(&text);
+                }
+            }
+            Hit::ChatMenu => {
+                self.sheet = Some(Sheet::ChatMenu);
+                self.redraw();
+            }
+            Hit::Voices => self.go(Screen::Voices),
+            Hit::Voice(i) => {
+                let Some((_, id)) = words::VOICES.get(i) else { return };
+                let changed = self.data.state.voice.as_deref().unwrap_or(words::DEFAULT_VOICE) != *id;
+                self.data.state.voice = Some(id.to_string());
+                self.data.save_state();
+                self.feel("tick");
+                self.preview(i);
+                if changed {
+                    self.restart_for_voice();
+                }
+                self.redraw();
+            }
+            Hit::Units(i) => {
+                let mut p = self.data.state.profile.clone();
+                p.units = if i == 0 { Units::Lb } else { Units::Kg };
+                self.data.set_profile(p);
+                self.redraw();
+            }
+            Hit::CallScreen(i) => {
+                // a call in progress keeps its screen; the next one uses this
+                self.data.state.call_screen = if i == 0 { CallScreen::Violet } else { CallScreen::Trainer };
+                self.data.save_state();
+                self.redraw();
+            }
+            Hit::Memory => self.go(Screen::Memory),
+            Hit::ClearMemory => self.confirm(Confirm::Memory),
+            Hit::ClearHistory => self.confirm(Confirm::History),
+            Hit::ClearAll => self.confirm(Confirm::All),
+            Hit::Confirm => {
+                match self.sheet.take() {
+                    Some(Sheet::Confirm(Confirm::History)) => {
+                        self.data.clear_chat();
+                        self.say("Conversation history cleared.");
+                    }
+                    Some(Sheet::Confirm(Confirm::Memory)) => {
+                        self.data.state.memory.clear();
+                        self.data.save_state();
+                        self.say("Memory cleared.");
+                    }
+                    Some(Sheet::Confirm(Confirm::All)) => {
+                        let ups = self.live.end(&mut self.data);
+                        self.updates(ups);
+                        self.data.clear_all(&c);
+                        self.under.clear();
+                        self.enter(Screen::Today);
+                        self.say("All Trainer data cleared.");
+                    }
+                    Some(Sheet::ChatMenu) => self.sheet = Some(Sheet::Confirm(Confirm::History)),
+                    _ => {}
+                }
+                self.redraw();
+            }
+            Hit::Cancel => {
+                let failed = matches!(self.sheet, Some(Sheet::Failed { .. } | Sheet::Mic));
+                self.sheet = None;
+                if failed && self.screen == Screen::Call && !self.live.active() {
+                    self.back();
+                }
+                self.redraw();
+            }
+            Hit::Scripted => {
+                self.sheet = None;
+                let ups = self.live.start_scripted(&mut self.data, &c);
+                if self.screen != Screen::Call {
+                    self.go(Screen::Call);
+                }
+                self.updates(ups);
+            }
+            Hit::TryAgain => {
+                self.sheet = None;
+                self.start_call(&c, self.live.persona == Persona::Passive);
+            }
+            Hit::OpenSettings => {
+                self.sheet = None;
+                if self.still.is_some() || violet::sys("open /apps/settings").trim() != "ok" {
+                    self.say("Open Settings, choose Trainer, and allow the microphone.");
+                }
+                if self.screen == Screen::Call && !self.live.active() {
+                    self.back();
+                }
+                self.redraw();
+            }
+        }
+    }
+
+    fn confirm(&mut self, what: Confirm) {
+        self.sheet = Some(Sheet::Confirm(what));
+        self.redraw();
+    }
+
+    /// Done on the celebration: the card goes and the top edge is live again; the call goes on.
+    fn finish_celebration(&mut self) {
+        self.shown = None;
+        self.top_said.clear();
+        if matches!(self.screen, Screen::Celebration | Screen::Share) {
+            self.back();
         }
         self.redraw();
     }
 
-    fn offer_swap(&mut self, block: usize, exercise: usize) {
-        let Some(ex) = self.plan.as_ref().and_then(|p| p.blocks.get(block)).and_then(|b| b.exercises.get(exercise)) else { return };
-        let id = ex.key.clone().or_else(|| library::find(&ex.name).map(|e| e.id.to_string()));
-        let options: Vec<_> = id
-            .map(|id| {
-                library::alternatives(&id, &self.profile, 4)
-                    .into_iter()
-                    .map(|e| (e.id, e.name.to_string(), screens::level_words(e.level).to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if options.is_empty() {
-            fp::feel::haptic("warning");
+    /// A set box on the plan: an open one is done by touch (logged, the coach
+    /// told); a done or skipped one is open again (a silent note). Only the
+    /// plan of today's workout takes touches.
+    fn set_box(&mut self, task: u32, iteration: u32, step: u32) {
+        if !self.plan_takes_touches() {
             return;
         }
-        fp::feel::haptic("press");
-        self.swap = Some(Swap { block, exercise, name: ex.name.clone(), options });
-        self.redraw();
-    }
-
-    // ---------------------------------------------------------------- Violet and the headphones
-
-    fn answer_api(&mut self) {
-        let Ok(Some(req)) = violet::app_api::take() else { return };
-        let payload = String::from_utf8_lossy(&req.payload).trim().to_string();
-        let now = self.now();
-        let live = self.live.is_some();
-        let answer = match (req.method.as_str(), live) {
-            ("status", true) => self.live.as_ref().map_or_else(String::new, |l| words::status_json(&l.view(now))),
-            ("status", false) => words::idle_json(self.screen.word(), self.plan.as_ref().map(|p| p.title.as_str())),
-            ("done", true) => {
-                let (reps, load) = words::parse_done(&payload);
-                self.done(reps, load);
-                "ok".into()
-            }
-            ("done", false) if self.screen == Screen::Plan && self.plan.is_some() => {
-                self.start();
-                "started".into()
-            }
-            ("skip", true) => self.answer(|s, now| s.skip(now)),
-            ("pause", true) => self.answer(|s, now| s.pause(now)),
-            ("resume", true) => self.answer(|s, now| s.resume(now)),
-            ("rest", true) => {
-                let secs = payload.parse::<u16>().ok().filter(|s| (1..=600).contains(s)).unwrap_or(30);
-                self.answer(|s, now| s.add_rest(now, secs))
-            }
-            ("end", true) => {
-                self.end();
-                "ended".into()
-            }
-            ("plan", true) => "busy: a workout is on".into(),
-            ("plan", false) => {
-                self.ask.note = payload.chars().take(400).collect();
-                self.plan_now("", None);
-                "planning".into()
-            }
-            (m, _) if METHODS.contains(&m) => "no workout".into(),
-            _ => "unsupported".into(),
+        let c = self.clock();
+        let Some(plan) = self.shown_plan() else { return };
+        let id = plan.id.clone();
+        let Some(t) = plan.board.tasks.get(&task) else { return };
+        let sel = words::selector(t, iteration, step);
+        let cell = if t.is_looped() {
+            let step = if t.steps.len() <= 1 { t.steps.first().map_or(step, |s| s.id) } else { step };
+            t.cell(iteration, step).map(|x| x.status)
+        } else {
+            Some(t.status)
         };
-        let _ = req.respond(answer.as_bytes());
+        let ups = match cell {
+            Some(Cell::Todo) => {
+                self.feel("commit");
+                self.live.touch_done(&mut self.data, &c, Some(&sel), None, None)
+            }
+            Some(_) => {
+                self.feel("tick");
+                self.live.uncheck(&mut self.data, &c, &id, &sel)
+            }
+            None => return,
+        };
+        self.updates(ups);
+        self.redraw();
     }
 
-    fn answer(&mut self, act: impl FnOnce(&mut Session, u64) -> Vec<Event>) -> String {
-        if self.with_session(act) { "ok" } else { "no workout" }.into()
-    }
-
-    fn media(&mut self, code: u16, value: i32) {
-        if code == device::MEDIA_LOST {
-            if self.remote.is_some() {
-                self.listen_to_headset(value);
-            }
-            return;
-        }
-        if !self.profile.headset_controls || self.live.is_none() {
-            return;
-        }
-        match code {
-            device::MEDIA_PLAY | device::MEDIA_PAUSE => self.done(None, None),
-            device::MEDIA_NEXT => {
-                self.with_session(|s, now| s.skip(now));
-            }
-            _ => {}
+    /// What Copy copies: the share card's text, or the plan's.
+    pub(crate) fn copy_text(&self) -> String {
+        match (&self.screen, &self.shown) {
+            (Screen::Share, Some(s)) if !self.share_workout => words::achievement_text(&s.c, &self.share_on),
+            _ => self.shown_plan().map(|p| words::plan_text(&p.name, &p.board)).unwrap_or_default(),
         }
     }
 
@@ -1004,43 +1048,130 @@ impl App {
     fn wait(&self) -> Option<Duration> {
         let mut wait: Option<Duration> = None;
         let mut sooner = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
-        let animating = self.in_front && self.still.is_none() && (self.planning.is_some() || self.summary.as_ref().is_some_and(|s| s.asking.is_some()));
-        if self.scroll.moving() || self.touch.alive().next().is_some() || animating {
-            sooner(violet::frame::due());
+        if self.live.active() || self.live.timers.current.is_some() {
+            sooner(PUMP);
         }
-        if self.planning.is_some() || self.voice_rx.is_some() || self.summary.as_ref().is_some_and(|s| s.asking.is_some()) {
-            sooner(POLL);
+        if self.typing.is_some() || self.running.is_some() || self.preview_rx.is_some() || self.clips_rx.is_some() || self.asking.is_some() || !self.work.is_empty() && !self.live.active() {
+            sooner(PUMP);
         }
-        if let Some(live) = &self.live {
-            let now = self.now();
-            if let Feed::Session(s) = &live.feed {
-                if let Some(due) = s.next_due_ms(now) {
-                    sooner(Duration::from_millis(due.saturating_sub(now)));
+        if let Some((_, until)) = &self.notice {
+            sooner(Duration::from_millis((until - self.now()).max(0) as u64));
+        }
+        if self.in_front {
+            let moving = self.scroll.moving() || self.touch.alive().next().is_some() || self.compose.moving() || self.animating();
+            if moving {
+                sooner(violet::frame::due());
+            }
+            if self.screen == Screen::Chat {
+                if let Some(w) = self.compose.wait() {
+                    sooner(w);
                 }
             }
-            if self.in_front && self.still.is_none() {
-                sooner(self.tick_every(&live.view(now)).saturating_sub(self.ring_at.elapsed()));
-            }
-            sooner(WAKE_EVERY);
+        }
+        if let Some(t) = self.thought_at {
+            sooner(THINK_EVERY.saturating_sub(t.elapsed()));
         }
         wait
     }
 
-    /// What the clock brought: answers, the session's moments, movement.
+    /// Something on the screen moves by itself.
+    fn animating(&self) -> bool {
+        let connecting = matches!(self.live.status, Status::Connecting { .. } | Status::Retry { .. });
+        let glow = matches!(self.live.phase, violet::agent::Phase::Speaking | violet::agent::Phase::User) && self.live.status == Status::Live;
+        let confetti = self.shown.as_ref().is_some_and(|s| self.screen == Screen::Celebration && self.t() - s.at < 5.0);
+        let flash = self.flash_at.is_some_and(|at| self.now() - at < FLASH_MS);
+        connecting || glow || confetti || flash || self.typing.is_some()
+    }
+
+    /// What the clock brought: the call, answers, timers, movement.
     fn step(&mut self, f: &Typography) {
-        self.planning_news();
-        self.voice_news();
-        self.debrief_news();
-        let now = self.now();
-        if let Some(s) = self.live.as_mut().and_then(Live::session) {
-            let events = s.tick(now);
-            self.happened(events, now);
+        let c = self.clock();
+        let ups = self.live.pump(&mut self.data, &c);
+        self.updates(ups);
+        self.typing_news();
+        self.work_news();
+        if let Some((rx, just_log)) = &self.asking {
+            let just_log = *just_log;
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.asking = None;
+                    match answer {
+                        Ok(()) => self.start_call_now(&c, just_log),
+                        Err("mic") => self.sheet = Some(Sheet::Mic),
+                        Err(_) => {
+                            self.sheet = Some(Sheet::Failed {
+                                reason: "Trainer needs your permission to talk to Violet's model. Allow it when the phone asks, or in Settings › Applications.".into(),
+                            })
+                        }
+                    }
+                    self.redraw();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.asking = None,
+            }
         }
-        if self.live.is_some() && self.still.is_none() {
-            self.keep_awake(true);
-            self.top_timer(now);
+        if let Some(rx) = &self.clips_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok((line, pcm)) => {
+                        self.clips.insert(line, pcm);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.clips_rx = None;
+                        break;
+                    }
+                }
+            }
         }
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Ok(Ok(pcm)) => {
+                    self.preview_rx = None;
+                    if let Some(e) = self.engine() {
+                        e.send(Cmd::Play { clip: Some(pcm), tone: None, urgent: true });
+                    }
+                    self.playing = None;
+                    self.redraw();
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview_rx = None;
+                    self.playing = None;
+                    self.say("Couldn't load voices");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(t) = self.thought_at {
+            if t.elapsed() >= THINK_EVERY {
+                self.thought_at = Some(Instant::now());
+                self.tone(Tone::Tick, false);
+            }
+        }
+        if self.notice.as_ref().is_some_and(|(_, until)| c.utc_ms >= *until) {
+            self.notice = None;
+            self.redraw();
+        }
+        if self.flash_at.is_some_and(|at| c.utc_ms - at >= FLASH_MS) {
+            self.flash_at = None;
+            self.redraw();
+        }
+        self.top_edge();
+        if self.screen == Screen::Chat {
+            let (again, sent) = self.compose.step(violet::frame::time());
+            if let Some(text) = sent {
+                self.send(&text);
+            }
+            if again {
+                self.redraw();
+            }
+        }
+        // what changed on the page is drawn again, and what moves by itself
         let page = self.page(f);
+        self.scroll.bound(page.max_scroll());
+        if self.stick {
+            self.scroll.off = self.scroll.max;
+        }
         let was = self.scroll.off;
         self.scroll.step(1.0 / 60.0);
         if self.scroll.off != was {
@@ -1051,103 +1182,126 @@ impl App {
                 self.damage = self.damage.union(area(at));
             }
         }
-        // (a preview stands still)
-        if self.in_front && self.still.is_none() {
-            let moving = |k: &layout::Kind| matches!(k, layout::Kind::Ring(_));
-            if let Some(at) = page.place_of(moving, self.scroll.off) {
-                self.damage = self.damage.union(area(at));
-            }
-            let every = self.live.as_ref().map(|l| self.tick_every(&l.view(now)));
-            if self.screen == Screen::Live && every.is_some_and(|e| self.ring_at.elapsed() >= e) {
-                self.ring_at = Instant::now();
-                let ticking = |k: &layout::Kind| matches!(k, layout::Kind::Countdown { .. } | layout::Kind::Bar(_) | layout::Kind::NameLine(..));
-                for p in page.parts.iter().filter(|p| ticking(&p.kind)) {
-                    self.damage = self.damage.union(area(page.seen(p, self.scroll.off)));
-                }
-            }
+        if self.seen.as_ref() != Some(&page) || (self.in_front && self.animating()) {
+            self.damage = everything();
         }
+        self.seen = Some(page);
     }
 
-    /// How often the Live screen's moving parts are drawn again.
-    fn tick_every(&self, v: &View) -> Duration {
-        if v.secs_left.is_some() { RING_EVERY } else { CLOCK_EVERY }
-    }
-
-    /// While Trainer is behind, the top edge counts the rest or the timed set down.
-    fn top_timer(&mut self, now: u64) {
-        let Some(live) = &self.live else { return };
-        let v = live.view(now);
-        let counting = match v.phase {
-            Phase::GetReady { .. } => Some(0),
-            Phase::Work { until_ms: Some(_) } => Some(1),
-            Phase::Rest { .. } => Some(2),
-            _ => None,
-        };
-        let want = if self.in_front { None } else { counting.map(|c| (v.step, c)) };
-        if want == self.timer {
+    /// While Trainer is behind, the top edge shows the timer (its one key
+    /// pauses it, a paused one's key starts it), else what was logged, or the
+    /// celebration until Done.
+    fn top_edge(&mut self) {
+        if self.still.is_some() {
             return;
         }
-        match (want, v.secs_left) {
-            (Some(_), Some(secs)) => {
-                top::live(Some(&top::Say::timer(secs)));
+        let now = self.now();
+        let want: Option<(String, top::Say)> = if self.in_front || !self.live.active() {
+            None
+        } else if let Some(t) = &self.live.timers.current {
+            let left = (t.left_ms(now) + 999) / 1000;
+            if t.running() {
+                let end = now + t.left_ms(now);
+                Some((format!("run {} {}", t.id, end / 1000), top::Say::timer(left as u32)))
+            } else {
+                Some((format!("pause {} {left}", t.id), top::Say::note(&t.label, &format!("Paused \u{b7} {}", words::clock(left as u32))).key("Start")))
             }
-            _ => {
-                top::live(None);
+        } else if let Some(s) = &self.shown {
+            Some((format!("done {}", s.msg), top::Say::note("Workout Complete!", &format!("{} min \u{b7} {} KCal", s.c.duration_min, s.c.calories))))
+        } else if !self.live.tally.entries.is_empty() {
+            let kcal = self.live.tally.calories.round() as i64;
+            Some((format!("log {} {kcal}", self.live.tally.entries.len()), top::Say::note(&self.live.tally.latest, &format!("Logged \u{b7} {kcal} Calories"))))
+        } else {
+            Some(("ready".into(), top::Say::note("Ready to workout...", "Trainer")))
+        };
+        let key = want.as_ref().map_or(String::new(), |(k, _)| k.clone());
+        if key == self.top_said {
+            return;
+        }
+        top::live(want.as_ref().map(|(_, s)| s));
+        self.top_said = key;
+    }
+
+    /// The top edge's answers: the timer's key pauses it, a paused one's starts it.
+    fn top_answers(&mut self) {
+        let c = self.clock();
+        for (key, answer) in top::answers() {
+            if !key.starts_with("live") {
+                continue;
+            }
+            match answer.as_str() {
+                "end" => self.live.timer_pause(&c),
+                "key" => self.live.timer_resume(&c),
+                _ => {}
             }
         }
-        self.timer = want;
+        self.top_edge();
+        self.redraw();
     }
 
     fn event(&mut self, e: &device::Event, f: &Typography) {
         if e.focus_gained() {
             self.in_front = true;
             fp::refresh();
+            self.zone = Clock::now();
             self.touch.rest();
             self.finger = None;
-            let now = self.now();
-            self.top_timer(now);
+            self.top_edge();
+            self.opened();
             self.redraw();
         } else if e.focus_lost() {
             self.in_front = false;
             self.touch.rest();
             self.finger = None;
-            let now = self.now();
-            self.top_timer(now);
+            self.top_edge();
         } else if e.config_changed() {
             if fp::refresh() {
                 self.redraw();
             }
         } else if e.kind == device::LIFECYCLE && e.value == device::QUIT {
-            self.save_live();
-        } else if e.kind == device::APP_API {
-            self.answer_api();
-        } else if e.kind == device::MEDIA {
-            self.media(e.code, e.value);
+            // Closing the app ends the call, telling the model nothing.
+            let ups = self.live.end(&mut self.data);
+            self.updates(ups);
+        } else if e.kind == device::TOP {
+            self.top_answers();
         } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
-            self.finger_at(e.kind, e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE, f);
+            self.finger_at(e.kind, e.x, e.y, f);
         }
     }
 
-    fn finger_at(&mut self, kind: u16, x: f32, y: f32, f: &Typography) {
+    fn finger_at(&mut self, kind: u16, px: i32, py: i32, f: &Typography) {
+        let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
         let page = self.page(f);
         self.scroll.bound(page.max_scroll());
         let t = device::monotonic_us() as f64 / 1e6;
+        // the chat's field and keyboard come first
+        if self.screen == Screen::Chat && self.sheet.is_none() && self.finger.as_ref().is_none_or(|fg| fg.typing) {
+            if let Some(sent) = self.compose.touch(kind, px, py, screens::foot_y()) {
+                self.finger = (kind != device::TOUCH_UP).then_some(Finger { x, y, hit: None, drags: false, typing: true });
+                if let Some(text) = sent {
+                    self.send(&text);
+                }
+                self.redraw();
+                return;
+            }
+        }
         match kind {
             device::TOUCH_DOWN => {
                 let hit = page.hit(x, y, self.scroll.off);
                 if let Some(h) = hit {
                     self.touch.down(h);
-                    fp::feel::haptic("press");
+                    self.feel("press");
                 }
                 if page.sheet.is_empty() && page.max_scroll() > 0.0 && (page.window.0..page.window.1).contains(&y) {
                     self.scroll.grab(y, t);
                 }
-                self.finger = Some(Finger { x, y, hit, drags: false });
+                self.finger = Some(Finger { x, y, hit, drags: false, typing: false });
             }
             device::TOUCH_MOVE => {
                 let Some(fg) = self.finger.as_mut() else { return };
                 if !fg.drags && self.scroll.dragging() && (y - fg.y).abs() > DRAG {
                     fg.drags = true;
+                    self.stick = false;
                     self.touch.leave();
                 }
                 if fg.drags {
@@ -1155,7 +1309,11 @@ impl App {
                     self.damage = everything();
                 } else if let Some(h) = fg.hit {
                     let still_on = page.place(h, self.scroll.off).is_some_and(|at| layout::on(at, x, y) || (x - fg.x).hypot(y - fg.y) < DRAG);
-                    if still_on { self.touch.back() } else { self.touch.leave() }
+                    if still_on {
+                        self.touch.back()
+                    } else {
+                        self.touch.leave()
+                    }
                 }
             }
             _ => {
@@ -1176,7 +1334,15 @@ impl App {
     fn draw(&mut self, cv: &mut Canvas, f: &Typography, area: Rect) {
         let page = self.page(f);
         self.scroll.bound(page.max_scroll());
+        if self.stick {
+            self.scroll.off = self.scroll.max;
+        }
         draw::page(cv, f, &page, self.scroll.off, &self.touch, self.t(), area);
+        if self.screen == Screen::Chat && self.sheet.is_none() {
+            cv.set_clip(area);
+            self.compose.draw(cv, f, screens::foot_y());
+            cv.reset_clip();
+        }
     }
 }
 
@@ -1191,10 +1357,9 @@ pub fn run() {
     let mut canvas = glass.canvas();
     let fonts = Typography::load();
     let mut app = match std::env::var("TRAINER_SCENE") {
-        Ok(name) => scenes::app(&name, wall_ms()),
+        Ok(name) => scenes::app(&name),
         Err(_) => App::load(),
     };
-    let _ = violet::app_api::advertise(&METHODS);
     app.draw(&mut canvas, &fonts, everything());
     glass.show_all(&canvas);
     app.damage = nothing();
@@ -1215,68 +1380,39 @@ pub fn run() {
             app.event(&e, &fonts);
         }
         app.step(&fonts);
-        let area = std::mem::replace(&mut app.damage, nothing());
+        let mut area = std::mem::replace(&mut app.damage, nothing());
+        if app.screen == Screen::Chat {
+            if let Some(caret) = app.compose.lives() {
+                area = area.union(caret);
+            }
+        }
         if !area.is_empty() && app.in_front {
             app.draw(&mut canvas, &fonts, area);
             glass.show(&canvas, area);
         }
     }
-    app.save_live();
+    let ups = app.live.end(&mut app.data);
+    app.updates(ups);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    /// Without Violet the phone plans from its library and says so; the workout
-    /// then runs from Start to the summary with taps alone, and lands in history.
-    #[test]
-    fn a_whole_workout_runs_from_the_plan_to_history() {
-        let data = std::env::temp_dir().join(format!("trainer-ui-{}", std::process::id()));
-        std::env::set_var("VIOLET_HOST_DATA", &data);
-        let f = Typography::load();
-        let now = 1_767_225_600_000;
-        let profile = Profile { voice: false, headset_controls: false, ..Profile::default() };
-        let mut app = App::new(Some(profile), Vec::new(), 0, now);
-        app.still = Some(now);
-        app.act(Hit::PlanIt);
-        assert_eq!(app.screen, Screen::Planning);
-        for _ in 0..200 {
-            app.step(&f);
-            if app.planning.is_none() {
-                break;
+/// Ask the phone for each power in turn and wait for the person's answer to each (the system's
+/// prompt is up meanwhile; `consent CAP` answers "ask" until it is answered). Err: the power
+/// refused, or not answered within 90 s.
+fn ask_ahead(caps: &[&'static str]) -> Result<(), &'static str> {
+    for cap in caps {
+        let since = std::time::Instant::now();
+        loop {
+            let answer = violet::sys(&format!("consent {cap}"));
+            match answer.trim() {
+                "allow" => break,
+                "deny" => return Err(cap),
+                _ if since.elapsed() > Duration::from_secs(90) => return Err(cap),
+                _ => std::thread::sleep(Duration::from_millis(400)),
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(app.screen, Screen::Plan, "a plan came");
-        assert!(app.note.contains("library"), "and says where it is from: {}", app.note);
-        app.act(Hit::Start);
-        assert_eq!(app.screen, Screen::Live);
-        let mut taps = 0;
-        for _ in 0..20_000 {
-            if app.screen != Screen::Live {
-                break;
-            }
-            let v = app.live.as_ref().map(|l| l.view(app.now())).expect("a workout");
-            if app.live.as_ref().is_some_and(|l| l.rating.is_some()) && matches!(v.phase, Phase::Rest { .. }) {
-                app.act(Hit::Effort(1));
-            } else if matches!(v.phase, Phase::Work { until_ms: None }) {
-                app.act(Hit::Done);
-                taps += 1;
-            }
-            app.still = app.still.map(|t| t + 1000);
-            app.step(&f);
-        }
-        assert_eq!(app.screen, Screen::Summary, "the workout finished");
-        assert!(taps > 0);
-        let sum = app.summary.as_ref().expect("a summary");
-        assert!(sum.log.completed && sum.totals.sets > 0);
-        assert!(app.page(&f).parts.iter().any(|p| p.hit == Some(Hit::Finish)));
-        app.act(Hit::Finish);
-        assert_eq!(app.screen, Screen::Today);
-        assert_eq!(app.history.len(), 1);
-        assert_eq!(store::load_history().len(), 1, "it is kept");
-        assert!(store::load_live().is_none(), "and nothing is left to resume");
-        let _ = std::fs::remove_dir_all(&data);
     }
+    Ok(())
 }

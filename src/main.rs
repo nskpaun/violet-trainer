@@ -1,28 +1,56 @@
-//! Trainer: companion Violet plans today's workout from who you are and what
-//! you did before, then coaches you through it out loud, over your music.
+//! Trainer: a live call with a coach. You talk, it answers, you can cut it
+//! off, and it uses tools while you talk: it plans today's workout with you,
+//! coaches it set by set, logs what you did and celebrates the end.
 //!
-//! - Planning asks the paired Mac's model through /dev/violet/agent
-//!   (`violet::agent::Ask`, `caps: llm`); no server is involved, and when the
-//!   Mac is out of reach the phone plans from its own library (planner.rs).
-//! - The coach's lines are rendered by Violet's voice on the Mac before the
-//!   workout starts and kept on the phone (voice.rs), so cues are instant and
-//!   on time with no network during the workout.
-//! - Music keeps its full Bluetooth quality: the phone's own microphone is
-//!   the only one Violet uses, so headphones stay on A2DP; the coach ducks
-//!   other streams while it speaks (audio.rs).
-//! - Violet can drive it by voice through app_api (`status`, `done`, `skip`,
-//!   `pause`, `resume`, `rest`, `plan`, `end`).
+//! - The call is an app session held by the phone's Agent (`caps: llm mic`,
+//!   API level 2, `violet::agent::Session`): the Agent keeps the microphone
+//!   and speaker, the Mac's model is the coach, and Trainer runs the tools
+//!   (live.rs, tools.rs) with the original's prompts (personas.rs).
+//! - The plan engine is the original's loop-task grid (engine/); the same
+//!   engine runs the voice intake (engine/intake.rs).
+//! - Typed chat is its own path through `violet::agent::Ask` (chat.rs).
+//! - Everything is kept in a handful of files under /data/trainer
+//!   (storage.rs, data.rs); a first-version install moves over (migrate.rs).
+//! - With no live call, a scripted coach walks the plan by touch (fallback.rs).
 mod audio;
-mod coach;
-mod history;
-mod library;
-mod model;
-mod planner;
-mod progression;
-mod session;
-mod store;
+mod chat;
+mod clock;
+mod data;
+mod entries;
+mod fallback;
+mod memory;
+mod migrate;
+mod personas;
+mod tools;
 mod ui;
-mod voice;
+
+// Helpers kept for the tests and for what is still to come (a storage
+// gauge, steppers on the call screen, the audio route note).
+#[allow(dead_code)]
+mod engine;
+#[allow(dead_code)]
+mod live;
+#[allow(dead_code)]
+mod storage;
+#[allow(dead_code)]
+mod timer;
+
+// The first version's model, kept because migrate.rs reads its files and
+// fallback.rs plans offline and speaks its cue lines with it.
+#[allow(dead_code)]
+mod coach;
+#[allow(dead_code)]
+mod history;
+#[allow(dead_code)]
+mod library;
+#[allow(dead_code)]
+mod model;
+#[allow(dead_code)]
+mod planner;
+#[allow(dead_code)]
+mod progression;
+#[allow(dead_code)]
+mod session;
 
 fn main() {
     ui::run();
