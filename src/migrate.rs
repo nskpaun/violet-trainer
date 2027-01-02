@@ -1,5 +1,5 @@
-//! Moving a first-version install over (same package, so the same
-//! /data/trainer folder). The first version kept `profile.json`, `plan.json`,
+//! Moving a first-version install over (same package: its folder
+//! /data/trainer/, read through `Store::first_version`). The first version kept `profile.json`, `plan.json`,
 //! `live.json` (a workout in progress), `history.jsonl` and `voice/` (one
 //! clip per coach line).
 //!
@@ -24,23 +24,22 @@ use crate::storage::{self, Store};
 const OLD: [&str; 4] = ["profile.json", "plan.json", "live.json", "history.jsonl"];
 
 pub fn run(store: &Store, clock: &Clock) {
+    let old = store.first_version();
     if store.exists(storage::STATE) {
         // Done before; anything left from a cut-short clean-up goes now.
-        for f in OLD {
-            store.remove(f);
-            store.remove(&format!("{f}.tmp"));
+        if old.dir.exists() {
+            let _ = std::fs::remove_dir_all(&old.dir);
         }
-        store.remove("voice");
         return;
     }
-    if !OLD.iter().any(|f| store.exists(f)) && !store.exists("voice") {
+    if !OLD.iter().any(|f| old.exists(f)) && !old.exists("voice") {
         return;
     }
-    store.remove("voice");
-    let profile: Option<model::Profile> = store.read_json("profile.json");
-    let plan: Option<model::Plan> = store.read_json("plan.json");
-    let live: Option<LiveIn> = store.read_json("live.json");
-    let history: Vec<model::SessionLog> = std::fs::read_to_string(store.path("history.jsonl")).map(|t| crate::history::parse(&t)).unwrap_or_default();
+    old.remove("voice");
+    let profile: Option<model::Profile> = old.read_json("profile.json");
+    let plan: Option<model::Plan> = old.read_json("plan.json");
+    let live: Option<LiveIn> = old.read_json("live.json");
+    let history: Vec<model::SessionLog> = std::fs::read_to_string(old.path("history.jsonl")).map(|t| crate::history::parse(&t)).unwrap_or_default();
 
     let mut state = State::default();
     let mut next = 1u64;
@@ -95,9 +94,7 @@ pub fn run(store: &Store, clock: &Clock) {
         && store.write_json(storage::TODAY, &serde_json::json!({"v": storage::SCHEMA, "plans": plans})).is_ok()
         && store.write_json(storage::STATE, &state).is_ok();
     if ok {
-        for f in OLD {
-            store.remove(f);
-        }
+        let _ = std::fs::remove_dir_all(&old.dir);
         let _ = clock;
     } else {
         eprintln!("trainer: could not move the first version's files over; tried again next start");
@@ -310,13 +307,14 @@ mod tests {
     fn a_first_version_install_moves_over_once() {
         let c = clock();
         let dir = storage::temp_dir("migrate");
-        first_version_files(&dir, c.utc_ms as u64);
-        let d = Data::open(Store::open(dir.clone()), &c);
+        // (the first version's folder, /data/trainer/; the new files sit directly in /data)
+        first_version_files(&dir.join("trainer"), c.utc_ms as u64);
+        let d = Data::open(Store::named(dir.clone(), "trainer".into()), &c);
         assert!(d.state.migrated);
         assert_eq!(d.state.profile.units, Units::Kg);
         // Old files and the voice cache are gone; only the new layout is left.
         assert!(d.store.others(&[storage::STATE, storage::TODAY, storage::PLANS, storage::ENTRIES, storage::CHAT]).is_empty(), "{:?}", d.store.others(&[]));
-        assert!(!dir.join("voice").exists() && !dir.join("profile.json").exists() && !dir.join("history.jsonl").exists());
+        assert!(!dir.join("trainer").exists(), "the first version's folder is gone once moved over");
         // Profile facts prefill the intake, marked done.
         let secs = intake::sections(&d.state.intake);
         assert_eq!(secs[1].facts[0], ("Goal: Build muscle".into(), true));
@@ -338,7 +336,7 @@ mod tests {
         assert_eq!(b.tasks[&3].steps.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Plank [30s]", "Dead bug x10", "Rest 45s"]);
         assert!(d.today_plan(&c).is_some());
         // A second open changes nothing.
-        let again = Data::open(Store::open(dir.clone()), &c);
+        let again = Data::open(Store::named(dir.clone(), "trainer".into()), &c);
         assert_eq!(again.entries.len(), 3);
         assert_eq!(again.plans.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);

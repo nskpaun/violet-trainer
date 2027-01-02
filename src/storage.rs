@@ -1,4 +1,9 @@
-//! Files under /data/trainer, sized for the smallest phone: the emulator
+//! Files directly in /data, named after the app (`/data/trainer.st` and so on):
+//! an installed app may only make `/data/NAME` and `/data/NAME.*`, only names
+//! directly in /data are kept across a restart (a folder `/data/NAME/` is not),
+//! and a name there is at most 16 characters (runtime/open/README.md, Policy),
+//! temporary copies included, so the keys are two letters and the temporary
+//! suffix one (`~`). Sized for the smallest phone: the emulator
 //! gives an app a quarter of its 2 MiB volume (512 KiB) and a quarter of the
 //! volume's files, which is 8 (`services/storage/vfs.rs`: `blocks / 4`,
 //! `inodes / 4`, with an inode per 16 blocks of 4 KiB). So Trainer keeps a
@@ -6,14 +11,16 @@
 //!
 //! | File | What | Written |
 //! |---|---|---|
-//! | `state.json` | profile, settings, intake, memory note, flags | on change (small) |
-//! | `today.json` | plans created today and yesterday, and one in progress | after every plan change |
-//! | `plans.json` | older plans, never edited again | when a day rolls over |
-//! | `entries.jsonl` | one line per logged item | appended |
-//! | `chat.jsonl` | typed chat and call transcripts, one line per message | appended |
+//! | `NAME.st` (`state.json`) | profile, settings, intake, memory note, flags | on change (small) |
+//! | `NAME.td` (`today.json`) | plans created today and yesterday, and one in progress | after every plan change |
+//! | `NAME.pl` (`plans.json`) | older plans | when a day rolls over or one changes |
+//! | `NAME.en` (`entries.jsonl`) | one line per logged item | appended |
+//! | `NAME.ch` (`chat.jsonl`) | typed chat and call transcripts, one line per message | appended |
 //!
-//! With the folder that is six of the eight, leaving one for the temporary
-//! name a small file is written under before it is renamed into place.
+//! That is five of the eight, leaving room for the temporary name a small file
+//! is written under before it is renamed into place. (The code names the
+//! files by their long names; `Store::path` maps them.) A first version kept
+//! a folder `/data/trainer/`, read once by the migration (`Store::folder`).
 //! Each file stays under a cap; past it the oldest lines or plans go. A write
 //! that fails (EDQUOT or ENOSPC comes back from `fsync` on Violet) prunes,
 //! retries once, and leaves a notice the app shows; it is never silent.
@@ -55,14 +62,46 @@ const IN_PLACE_ABOVE: u64 = 32 * 1024;
 #[derive(Debug, Clone)]
 pub struct Store {
     pub dir: PathBuf,
+    /// The app's name: files are `dir/NAME.KEY`. None: a plain folder (a
+    /// first version's, for the migration).
+    pub prefix: Option<String>,
     /// fsync every write (where EDQUOT and ENOSPC come back on Violet);
     /// host tests that write thousands of lines turn it off.
     pub sync: bool,
 }
 
-/// /data/trainer, or $VIOLET_HOST_DATA/trainer on the Mac host.
+/// /data, or $VIOLET_HOST_DATA on the Mac host.
 pub fn default_dir() -> PathBuf {
-    std::env::var_os("VIOLET_HOST_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data")).join("trainer")
+    std::env::var_os("VIOLET_HOST_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data"))
+}
+
+/// The app's name as the phone knows it: its folder under /apps (an installed
+/// copy may have another name than "trainer"), else "trainer".
+pub fn app_name() -> String {
+    std::env::current_exe().ok().and_then(|p| name_in(&p)).unwrap_or_else(|| "trainer".into())
+}
+
+fn name_in(exe: &Path) -> Option<String> {
+    let rest = exe.strip_prefix("/apps").ok()?;
+    let first = rest.components().next()?.as_os_str().to_str()?.to_string();
+    let ok = !first.is_empty() && first.len() <= 12 && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then_some(first)
+}
+
+/// The two-letter key a file is kept under.
+fn key(name: &str) -> Option<&'static str> {
+    Some(match name {
+        STATE => "st",
+        TODAY => "td",
+        PLANS => "pl",
+        ENTRIES => "en",
+        CHAT => "ch",
+        _ => return None,
+    })
+}
+
+fn long(key: &str) -> Option<&'static str> {
+    [STATE, TODAY, PLANS, ENTRIES, CHAT].into_iter().find(|n| self::key(n) == Some(key))
 }
 
 fn blocks(bytes: u64) -> u64 {
@@ -70,13 +109,53 @@ fn blocks(bytes: u64) -> u64 {
 }
 
 impl Store {
+    /// The app's files directly in `dir` (/data on the phone).
     pub fn open(dir: PathBuf) -> Store {
+        Store::named(dir, app_name())
+    }
+
+    pub fn named(dir: PathBuf, name: String) -> Store {
         let _ = fs::create_dir_all(&dir);
-        Store { dir, sync: true }
+        Store { dir, prefix: Some(name), sync: true }
+    }
+
+    /// A plain folder (a first version's `/data/trainer/`); nothing is made.
+    pub fn folder(dir: PathBuf) -> Store {
+        Store { dir, prefix: None, sync: true }
+    }
+
+    /// Where a first version of this app kept its files.
+    pub fn first_version(&self) -> Store {
+        Store::folder(self.dir.join(self.prefix.as_deref().unwrap_or("trainer")))
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+        match &self.prefix {
+            Some(p) => match key(name) {
+                Some(k) => self.dir.join(format!("{p}.{k}")),
+                None => self.dir.join(format!("{p}.{name}")),
+            },
+            None => self.dir.join(name),
+        }
+    }
+
+    /// The app's files in `dir`, by their long names (a folder: every name in it).
+    fn names(&self) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            match &self.prefix {
+                None => out.push(n),
+                Some(p) => {
+                    if let Some(k) = n.strip_prefix(&format!("{p}.")) {
+                        out.push(long(k).map(String::from).unwrap_or_else(|| k.to_string()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     pub fn size(&self, name: &str) -> u64 {
@@ -85,13 +164,11 @@ impl Store {
 
     /// (bytes charged in 4 KiB blocks, files including the folder).
     pub fn usage(&self) -> (u64, usize) {
-        let mut bytes = BLOCK;
-        let mut files = 1;
-        if let Ok(rd) = fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
-                files += 1;
-                bytes += e.metadata().map(|m| if m.is_dir() { BLOCK } else { blocks(m.len()) }).unwrap_or(BLOCK);
-            }
+        // (a folder counts itself as one file; flat files have none)
+        let (mut bytes, mut files) = if self.prefix.is_none() { (BLOCK, 1) } else { (0, 0) };
+        for n in self.names() {
+            files += 1;
+            bytes += fs::metadata(self.path(&n)).map(|m| if m.is_dir() { BLOCK } else { blocks(m.len()) }).unwrap_or(BLOCK);
         }
         (bytes, files)
     }
@@ -135,7 +212,6 @@ impl Store {
     /// Append one line; a line cut short by a crash is closed first.
     pub fn append_line<T: Serialize>(&self, name: &str, item: &T) -> io::Result<()> {
         let line = serde_json::to_vec(item).map_err(io::Error::other)?;
-        fs::create_dir_all(&self.dir)?;
         let mut f = OpenOptions::new().read(true).append(true).create(true).open(self.path(name))?;
         let len = f.seek(SeekFrom::End(0))?;
         let mut bytes = Vec::with_capacity(line.len() + 2);
@@ -169,29 +245,17 @@ impl Store {
         self.path(name).exists()
     }
 
-    /// Everything under the folder except these names.
+    /// The app's other files, except these names.
     pub fn others(&self, keep: &[&str]) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(rd) = fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                if !keep.contains(&n.as_str()) {
-                    out.push(n);
-                }
-            }
-        }
-        out.sort();
-        out
+        self.names().into_iter().filter(|n| !keep.contains(&n.as_str())).collect()
     }
 }
 
 /// Write to `name.tmp`, fsync, rename over `path`.
 fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    // (`~`, not `.tmp`: a name in /data is at most 16 characters)
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push("~");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
         let mut f = File::create(&tmp)?;
@@ -237,9 +301,27 @@ mod tests {
         let back: Vec<serde_json::Value> = s.read_lines(CHAT);
         assert_eq!(back.len(), 2);
         s.write_json(STATE, &serde_json::json!({"v": 1})).unwrap();
-        assert!(!s.path("state.json.tmp").exists());
-        assert_eq!(s.usage(), (3 * BLOCK, 3));
+        assert!(!s.dir.join("trainer.st~").exists());
+        assert_eq!(s.usage(), (2 * BLOCK, 2));
         assert_eq!(s.others(&[STATE]), vec![CHAT.to_string()]);
         let _ = fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn files_sit_directly_in_data_under_short_names() {
+        let dir = temp_dir("flat");
+        let s = Store::named(dir.clone(), "trainer".into());
+        s.write_json(STATE, &serde_json::json!({"v": 1})).unwrap();
+        s.append_line(ENTRIES, &serde_json::json!({"v": 1})).unwrap();
+        let mut names: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["trainer.en", "trainer.st"], "no folder: a folder in /data is lost at a restart");
+        // the longest installed name (12) with a key and the temporary suffix fits 16
+        assert!(format!("{}.st~", "x".repeat(12)).len() <= 16);
+        assert_eq!(name_in(Path::new("/apps/trainer2/bin/trainer2")).as_deref(), Some("trainer2"));
+        assert_eq!(name_in(Path::new("/apps/trainer")).as_deref(), Some("trainer"));
+        assert_eq!(name_in(Path::new("/tmp/x")), None);
+        assert_eq!(Store::named(dir.clone(), "trainer".into()).first_version().dir, dir.join("trainer"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

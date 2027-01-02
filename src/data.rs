@@ -260,14 +260,24 @@ impl Data {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("trainer: could not save {what}: {e}");
-                self.prune_hard();
+                // Only a full disk or quota is worth losing the oldest lines for; any other
+                // error is tried once more as it is.
+                let full = storage::is_full(&e);
+                if full {
+                    self.prune_hard();
+                }
                 match op(&self.store) {
-                    Ok(()) => {
+                    Ok(()) if full => {
                         self.notices.push(format!("Storage was full, so the oldest chat and history were removed to save {what}."));
                         true
                     }
+                    Ok(()) => true,
+                    Err(e) if storage::is_full(&e) => {
+                        self.notices.push(format!("Storage is full: {what} could not be saved."));
+                        false
+                    }
                     Err(e) => {
-                        self.notices.push(format!("Storage is full: {what} could not be saved ({e})."));
+                        self.notices.push(format!("Trainer could not save {what} ({e})."));
                         false
                     }
                 }
@@ -542,17 +552,18 @@ pub mod tests {
     }
 
     #[test]
-    fn a_failed_write_prunes_retries_and_says_so() {
+    fn a_failed_write_that_is_not_a_full_disk_is_retried_told_and_prunes_nothing() {
         let mut d = open("full");
         let c = clock();
         d.add_message(Role::User, "hello", false, None, c.utc_ms);
-        // A folder where the file should be makes every write fail.
+        // A folder where the file should be makes every write fail (not a full disk).
         std::fs::remove_file(d.store.path(storage::ENTRIES)).ok();
         std::fs::create_dir_all(d.store.path(storage::ENTRIES).join("x")).unwrap();
         d.add_entry(Entry { at: c.utc_ms, text: "Squats".into(), ..Entry::default() });
-        // prune_hard removed the stray folder's contents? It is a known name,
-        // so the retry still fails and the person is told.
-        assert!(d.notices.iter().any(|n| n.contains("could not be saved")), "{:?}", d.notices);
+        // The retry still fails and the person is told, without the word "full" and
+        // without losing the oldest chat to a prune.
+        assert!(d.notices.iter().any(|n| n.contains("could not save") && !n.contains("full")), "{:?}", d.notices);
+        assert_eq!(d.chat.len(), 1, "nothing pruned for an error that is not a full disk");
         let _ = std::fs::remove_dir_all(&d.store.dir);
     }
 
